@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chencohensolutions/blender-biomechanics/schemas/model-manifest.v1.schema.json",
+  "title": "Model manifest v1",
+  "description": "Describes an exported ONNX constraint-model bundle for Blender import. Generated from biomechanics_addon/schemas.py by tools/export_json_schemas.py; do not edit by hand. Python-only rules (check_model_compatibility is authoritative): object names, geometry fingerprints, scene scale_length and the fixed object's neutral matrix must match the live scene before a model is activated. Writer-only rules (build_model_manifest_v1): opset and scale_length are positive.",
+  "type": "object",
+  "required": [
+    "model_version",
+    "onnx_filename",
+    "opset",
+    "input_name",
+    "output_names",
+    "normalization",
+    "fixed_object",
+    "moving_object",
+    "fixed_fingerprint",
+    "moving_fingerprint",
+    "scale_length",
+    "neutral_fixed_matrix",
+    "neutral_moving_matrix",
+    "range",
+    "validity_threshold",
+    "pose_distance_target_mm",
+    "metrics"
+  ],
+  "properties": {
+    "model_version": {
+      "const": 1
+    },
+    "onnx_filename": {
+      "type": "string",
+      "description": "Sibling ONNX file name."
+    },
+    "opset": {
+      "type": "integer"
+    },
+    "input_name": {
+      "type": "string",
+      "description": "Name of the [batch, 6] float32 input."
+    },
+    "output_names": {
+      "type": "object",
+      "required": [
+        "validity_logit",
+        "clearance_mm"
+      ],
+      "properties": {
+        "validity_logit": {
+          "type": "string"
+        },
+        "clearance_mm": {
+          "type": "string"
+        }
+      }
+    },
+    "normalization": {
+      "type": "object"
+    },
+    "fixed_object": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "moving_object": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "fixed_fingerprint": {
+      "type": "string"
+    },
+    "moving_fingerprint": {
+      "type": "string"
+    },
+    "scale_length": {
+      "type": "number"
+    },
+    "pose_transform_version": {
+      "enum": [
+        1,
+        2
+      ],
+      "default": 1,
+      "description": "Absent in files written before cursor-pivot support; the validator fills in 1."
+    },
+    "neutral_fixed_matrix": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 16,
+      "maxItems": 16,
+      "description": "Fixed object's neutral world matrix, row-major."
+    },
+    "neutral_moving_matrix": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 16,
+      "maxItems": 16,
+      "description": "Moving object's neutral world matrix, row-major."
+    },
+    "rotation_center_world": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "World-space rotation pivot. When absent the validator fills in the translation column of neutral_moving_matrix (elements 3, 7, 11)."
+    },
+    "range": {
+      "type": "object",
+      "properties": {
+        "translation_limit_mm": {
+          "type": "number"
+        },
+        "rotation_limit_degrees": {
+          "type": "number"
+        },
+        "joint_radius_mm": {
+          "type": "number",
+          "default": 50.0
+        }
+      }
+    },
+    "validity_threshold": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "description": "Calibrated probability threshold; 1.0 is the most conservative."
+    },
+    "pose_distance_target_mm": {
+      "type": "number",
+      "default": 0.5
+    },
+    "metrics": {
+      "type": "object"
+    }
+  }
+}

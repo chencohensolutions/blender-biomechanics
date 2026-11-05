@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chencohensolutions/blender-biomechanics/schemas/package.v2.schema.json",
+  "title": "Training package v2",
+  "description": "Geometry and settings exported from interactive Blender for one fixed/moving Rigid pair. Generated from biomechanics_addon/schemas.py by tools/export_json_schemas.py; do not edit by hand. Python-only rules (validate_package_v2 is authoritative): fixed_object.name and moving_object.name must differ. Writer-only rules (build_package_v2): scale_length, translation_limit_mm, rotation_limit_degrees and joint_radius_mm are positive. Lengths are millimeters, angles degrees.",
+  "type": "object",
+  "required": [
+    "package_version",
+    "collection",
+    "fixed_object",
+    "moving_object",
+    "scale_length",
+    "range",
+    "sampling"
+  ],
+  "properties": {
+    "package_version": {
+      "const": 2
+    },
+    "collection": {
+      "type": "string",
+      "description": "Rigid collection name."
+    },
+    "fixed_object": {
+      "type": "object",
+      "required": [
+        "name",
+        "matrix_world",
+        "fingerprint"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Rigid fixed mesh object name."
+        },
+        "matrix_world": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 16,
+          "maxItems": 16,
+          "description": "Neutral world matrix, row-major, 16 values."
+        },
+        "fingerprint": {
+          "type": "string",
+          "description": "geometry_fingerprint() of the evaluated mesh (SHA-256 hex digest)."
+        }
+      }
+    },
+    "moving_object": {
+      "type": "object",
+      "required": [
+        "name",
+        "matrix_world",
+        "fingerprint"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Rigid moving mesh object name."
+        },
+        "matrix_world": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 16,
+          "maxItems": 16,
+          "description": "Neutral world matrix, row-major, 16 values."
+        },
+        "fingerprint": {
+          "type": "string",
+          "description": "geometry_fingerprint() of the evaluated mesh (SHA-256 hex digest)."
+        }
+      }
+    },
+    "scale_length": {
+      "type": "number",
+      "description": "Blender scene unit scale_length."
+    },
+    "pose_transform_version": {
+      "enum": [
+        1,
+        2
+      ],
+      "default": 1,
+      "description": "Absent in files written before cursor-pivot support; the validator fills in 1."
+    },
+    "rotation_center_world": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "World-space rotation pivot. When absent the validator fills in the translation column of moving_object.matrix_world (elements 3, 7, 11)."
+    },
+    "range": {
+      "type": "object",
+      "required": [
+        "translation_limit_mm",
+        "rotation_limit_degrees",
+        "joint_radius_mm"
+      ],
+      "properties": {
+        "translation_limit_mm": {
+          "type": "number"
+        },
+        "rotation_limit_degrees": {
+          "type": "number"
+        },
+        "joint_radius_mm": {
+          "type": "number",
+          "default": 50.0
+        }
+      }
+    },
+    "sampling": {
+      "type": "object",
+      "properties": {
+        "seed": {
+          "type": "integer"
+        },
+        "proxy_max_faces": {
+          "type": "integer"
+        },
+        "use_full_mesh_for_holdout": {
+          "type": "boolean"
+        }
+      }
+    },
+    "pose_distance_target_mm": {
+      "type": "number",
+      "default": 0.5
+    }
+  }
+}
