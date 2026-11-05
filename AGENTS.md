@@ -29,3 +29,9 @@
 - Run `python -m pytest -m "not blender"` (dependencies in `requirements-dev.txt`) for the bpy-free modules; CI runs it on every push. Tests load modules through `tools/_addon_import.py`; mark a test that needs `bpy` with `@pytest.mark.blender` so CI deselects it.
 - Use the `Blender: Run Add-on from Source` VS Code task for development checks; reload an open Blender session with `tools/dev_load.py`.
 - For Blender runtime, UI, registration, or training changes, run the relevant manual checks in [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) and [README.md](README.md). There is currently no automated Blender test suite.
+## Local CI
+
+`scripts/check.sh` runs what CI runs, on this Mac. `.githooks/pre-push` runs it before any push that updates `main`
+and stops the push if a check fails; turn it on once per clone with `git config core.hooksPath .githooks`. The hook
+checks this checkout, so it must be at the commit being pushed with nothing uncommitted. `git push --no-verify` skips
+it.
