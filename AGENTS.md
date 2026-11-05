@@ -17,8 +17,15 @@
 - Treat [BONE_NEAREST_NEIGHBORS.md](BONE_NEAREST_NEIGHBORS.md) as geometric reference data, not an anatomical attachment or joint graph.
 - Keep `bpy`, evaluated-mesh, modifier, and BVH work on Blender's main thread. Run expensive neural training in a separate Blender process through `tools/run_neural_training.ps1`, not a Python thread in the UI process.
 
+## Contracts and Specs
+
+- `biomechanics_addon/schemas.py` is the source of truth for package v2, dataset row v1, and model manifest v1. After changing it, run `python tools/export_json_schemas.py` and commit the regenerated `schemas/*.schema.json`; never edit those files by hand. Bump the schema version for any incompatible change.
+- Start feature work from a spec: `specs/NNN-name/spec.md` (requirements `FR-xxx`), `plan.md`, and `tasks.md`. Check a task only when the code does it, and cite the `FR-xxx` it serves.
+- Check plans against [.specify/memory/constitution.md](.specify/memory/constitution.md); update it in the same change when a rule here or in [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) changes.
+
 ## Validation
 
 - Run `python -m compileall biomechanics_addon` for a host-independent syntax check. A normal Python import is not a valid test when `bpy` is unavailable.
+- Run `python -m pytest -m "not blender"` (dependencies in `requirements-dev.txt`) for the bpy-free modules; CI runs it on every push. Tests load modules through `tools/_addon_import.py`; mark a test that needs `bpy` with `@pytest.mark.blender` so CI deselects it.
 - Use the `Blender: Run Add-on from Source` VS Code task for development checks; reload an open Blender session with `tools/dev_load.py`.
 - For Blender runtime, UI, registration, or training changes, run the relevant manual checks in [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) and [README.md](README.md). There is currently no automated Blender test suite.
