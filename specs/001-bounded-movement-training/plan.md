@@ -1,4 +1,12 @@
-## Plan: Bounded Two-Bone Movement Training
+# Implementation Plan: Bounded Two-Bone Movement Training
+
+**Feature**: `001-bounded-movement-training` | **Created**: 2026-08-16 | **Spec**: [spec.md](spec.md) | **Tasks**: [tasks.md](tasks.md)
+
+**Status**: Not implemented as written. The synchronous `biomechanics_addon/training.py` trainer this plan refines was removed in commit 5ec570b (2026-08-23); geometric pose labeling now lives in the external pipeline of [002](../002-external-neural-constraint-training/plan.md). See [tasks.md](tasks.md)
+
+This is the original technical plan, moved from `.github/prompts/` without edits to its steps. Its file paths (`c:/src/...`) are from the Windows checkout where it was written. Requirements (FR-xxx) are in `spec.md`; tasks and their state in `tasks.md`. Constitution: [.specify/memory/constitution.md](../../.specify/memory/constitution.md).
+
+## Summary
 
 Replace the current blocking six-dimensional grid run with a cancellable, bounded geometric trainer for two meshes in the Rigid collection, initially sacrum (fixed) and right ilium (moving). Persist geometry metrics separately from optional constraint scores so ligament and pubic spring models can be added or retuned later without repeating collision sampling.
 
