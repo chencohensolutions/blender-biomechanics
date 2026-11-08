@@ -63,7 +63,8 @@ class NameMapTest(unittest.TestCase):
             self.assertEqual(names.to_ct(names.to_atlas(ct)), ct)
         self.assertEqual(names.to_ct("strenum"), "sternum")
         self.assertEqual(names.to_atlas("sternum"), "strenum")
-        self.assertIsNone(names.to_ct("skull"))
+        self.assertEqual(names.to_ct("skull"), "skull")  # estimated bone
+        self.assertIsNone(names.to_ct("coccyx"))
 
     def test_discs_sides_and_ribs(self):
         self.assertEqual(names.disc_neighbors("disc_L4_L5"), ("vertebrae_L4", "vertebrae_L5"))
@@ -75,7 +76,8 @@ class NameMapTest(unittest.TestCase):
 
     def test_muscle_config_fills_side(self):
         config = muscles.config_for("iliopsoas", "left")
-        self.assertEqual(config["insertion"], ["femur_left"])
+        self.assertEqual(config["insertion"], ["femur_left", "femur_left_extension"])
+        self.assertIn("iliacus", config["atlas_names"])
         self.assertEqual(config["fallback"], ("femur L", "lesser_trochanter"))
 
 

@@ -202,7 +202,21 @@ def main():
         ligaments.append({"name": ligament["name"], "side": (match.group(1).upper() if match else "M"), "ends": ends})
 
     ligaments.extend(tendon_ligaments)
+    # Every attachment region carried into the CT frame, including the muscles derived from CT
+    # meshes: their tendon ends are not in the scan, and the add-on takes those ends from here.
+    regions_ct = []
+    for region in attachments["regions"]:
+        placed_region = place(region["points"])
+        regions_ct.append({
+            "muscle": region["muscle"],
+            "core": core_name(region["muscle"]),
+            "kind": region["kind"],
+            "index": region["index"],
+            "side": region["side"],
+            **placed_region,
+        })
     out = {
+        "regions": regions_ct,
         "about": "Z-Anatomy (CC BY-SA 4.0) muscle attachments and ligaments carried into the CT frame by the bone each lands on.",
         "muscles": muscles,
         "ligaments": ligaments,

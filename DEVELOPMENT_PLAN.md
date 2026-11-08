@@ -580,6 +580,19 @@ joints, welds) is `ct_topology.py` (phase 3-4 work); this part builds the scene 
    Sweep (every group at full activation, 250 solves): nothing beyond 52 mm, no divergence;
    33 groups (limb muscles, rectus abdominis) still creep 15-43 mm at 250 solves; 5 groups
    stretch short spinal ligaments past 50 % (C2-C3, L4-L5, C6-C7; 3-6 mm rest lengths).
+9. Attachments (hen, 2026-11-08: "fix all strings attachment"): `map_atlas_strings.py` also
+   writes every Z-Anatomy attachment region in the CT frame (`regions`), and Derive Muscle
+   Attachments takes a CT muscle's missing tendon end from its regions
+   (`ct_muscles.ATLAS_NAMES`) before falling back to an atlas landmark or the nearest point;
+   a muscle with no origin patch takes its origins from the regions too
+   (sternocleidomastoid, left internal oblique now have strings). Flagged ends 90 -> 42;
+   the rest are latissimus (its atlas insertion lands on the scapula), gluteus minimus,
+   posterior scalene, right quadratus lumborum. "On estimated bone" is now information,
+   not a review flag. `bone_fields.mesh_fingerprint` keyed its cache by mesh pointer, and
+   re-imported bones of the same size reused it: 8 bodies of fullbody_1 had stale fields.
+   It now keys on `session_uid`, and import, merge, and split clear it. Frozen as
+   `ct_chain_package_fullbody_2`: same 77 bodies, 91 pairs (+3 right forearm), 439 muscle
+   strings in 144 groups.
 7. Worker settings: **Settle (mm)** (default 0.01) and **Max Solves** (400, then a still
    creeping pose is held and logged), passed as `--settle-mm` / `--max-solves`;
    `--contact-check` names the exact overlap pass used at settle with learned limits

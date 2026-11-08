@@ -41,7 +41,9 @@ def _millimeters_per_unit(scene):
 def mesh_fingerprint(obj):
     """Fast content hash of a mesh's local vertices and polygon count."""
     mesh = obj.data
-    key = mesh.as_pointer()
+    # session_uid is unique per datablock for the whole session; a pointer alone can be reused by
+    # a new mesh of the same size (re-imported bones), which returned a stale fingerprint.
+    key = (getattr(mesh, "session_uid", None), mesh.as_pointer())
     cached = _fingerprints.get(key)
     if cached is not None and cached[0] == (len(mesh.vertices), len(mesh.polygons)):
         return cached[1]

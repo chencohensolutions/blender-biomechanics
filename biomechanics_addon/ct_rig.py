@@ -39,7 +39,7 @@ from mathutils import Matrix  # pyright: ignore[reportMissingImports]
 from . import ct_geometry as geometry
 from . import ct_names as names
 from .alignment import local_vertices
-from .bone_fields import cache_directory, compute_field_from_geometry, mesh_fingerprint
+from .bone_fields import _fingerprints, cache_directory, compute_field_from_geometry, mesh_fingerprint
 from .chain_package import save_package
 from .chain_solver import quat_to_matrix
 from .distance_field import DistanceField
@@ -184,6 +184,7 @@ def merge_extensions(scene):
         if data.users == 0:
             bpy.data.meshes.remove(data)
         merged.append((name, base_name))
+    _fingerprints.clear()  # meshes changed: recompute content hashes
     return merged
 
 
@@ -210,6 +211,7 @@ def split_extensions(scene):
                 obj.vertex_groups.remove(group)
         del obj[MERGED_PROPERTY]
         restored.append(obj.name)
+    _fingerprints.clear()  # meshes changed: recompute content hashes
     return restored
 
 
@@ -270,6 +272,7 @@ def import_estimated_bones(scene, directory=None):
             obj[FOLLOWS_PROPERTY] = name[: -len("_extension")]
         obj[NEUTRAL_PROPERTY] = _matrix_to_list(obj.matrix_world)
         created.append(name)
+    _fingerprints.clear()  # meshes changed: recompute content hashes
     return created
 
 
@@ -560,6 +563,27 @@ def _origin_from_muscle_end(points, bones, insertion, contacts, fallbacks, units
     return {"bone": name, "point": surface, "count": 0, "spread": 0.0, "source": "nearest_end", "gap_mm": gap * units}
 
 
+def _muscle_gap(points, point):
+    return float(np.min(np.linalg.norm(points - np.asarray(point), axis=1)))
+
+
+def _snap(bone, point):
+    return geometry.snap_to_surface(bone["field"], bone["matrix"], bone["matrix_inverse"], np.asarray(point, dtype=np.float64)[None])[0]
+
+
+def _atlas_regions(scene):
+    """Z-Anatomy attachment regions in the CT frame (tools/ct/map_atlas_strings.py), or []."""
+    path = _cache_path(scene, ATLAS_STRINGS_FILE)
+    if not os.path.exists(path):
+        return []
+    with open(path, "r", encoding="utf-8") as handle:
+        regions = json.load(handle).get("regions", [])
+    for region in regions:
+        if region["bone"].endswith("_extension") and bpy.data.objects.get(region["bone"]) is None:
+            region["bone"] = region["bone"][: -len("_extension")]  # joined into its scanned bone
+    return regions
+
+
 def _enough_contacts(contacts, config):
     """Segmental muscles need patches on two bones; converging ones a patch off the insertion bones."""
     bones = {contact["bone"] for contact in contacts}
@@ -578,6 +602,7 @@ def derive_muscle_attachments(scene, path=None, report=None):
     if len(bones) < len(bone_objects()):
         raise ValueError("Precompute Collision Fields first")
     resolver = None
+    regions_ct = _atlas_regions(scene)
     muscles_out = {}
     totals = {"muscles": 0, "contacts": 0, "strings": 0, "review": 0}
     for name, obj in sorted(collection_meshes(names.COLLECTION_MUSCLES).items()):
@@ -593,8 +618,24 @@ def derive_muscle_attachments(scene, path=None, report=None):
             notes.append(f"patches found only within {contact_mm:g} mm of bone (segmentation gap)")
         fallbacks = {}
         fallback_reason = ""
+        fallback_source = "atlas_landmark"
         insertion = [bone for bone in config["insertion"] if bone in bones]
+        atlas_regions = [
+            region for region in regions_ct
+            if region["core"] in config["atlas_names"] and region["side"] == names.SIDE_TO_ATLAS.get(side, "M") and region["bone"] in bones
+        ]
         if config["pattern"] == "converge" and insertion and not any(contact["bone"] in insertion for contact in contacts):
+            # The tendon is not in the scan: take the insertion from the muscle's Z-Anatomy attachment
+            # region on the insertion bone (the one nearest the muscle), snapped to the bone.
+            on_insertion = [region for region in atlas_regions if region["bone"] in insertion]
+            if on_insertion:
+                region = min(on_insertion, key=lambda item: _muscle_gap(points, item["point"]))
+                bone = region["bone"]
+                fallbacks[bone] = _snap(bones[bone], region["point"])
+                fallback_reason = ""
+                fallback_source = "atlas_region"
+                notes.append(f"no contact on {bone}: insertion from the Z-Anatomy region {region['muscle']} {region['kind']}{region['index']}")
+        if config["pattern"] == "converge" and insertion and not any(contact["bone"] in insertion for contact in contacts) and not fallbacks:
             if "fallback" in config:
                 atlas_bone, landmark = config["fallback"]
                 try:
@@ -612,6 +653,14 @@ def derive_muscle_attachments(scene, path=None, report=None):
                 fallbacks[bone] = geometry.snap_to_surface(bones[bone]["field"], bones[bone]["matrix"], bones[bone]["matrix_inverse"], nearest[None])[0]
                 fallback_reason = f"insertion is the {bone} point nearest the muscle: no contact patch (tendon not in the scan)"
                 notes.append(f"no contact on {bone}: insertion is its point nearest the muscle ({distances.min() * units:.0f} mm away)")
+        off_insertion = [region for region in atlas_regions if region["bone"] not in insertion]
+        if config["pattern"] == "converge" and off_insertion and not any(contact["bone"] not in insertion for contact in contacts):
+            # no origin patch either: the Z-Anatomy origin regions (sternocleidomastoid on the sternum
+            # and clavicle, rectus abdominis on the ribs ...) give one string each
+            for region in off_insertion:
+                contacts.append({"bone": region["bone"], "point": _snap(bones[region["bone"]], region["point"]), "count": 0,
+                                 "spread": 0.0, "source": "atlas_region"})
+            notes.append(f"no origin patch: {len(off_insertion)} origins from the Z-Anatomy regions")
         if config["pattern"] == "converge" and config.get("origin_fallback", True) and not any(contact["bone"] not in insertion for contact in contacts):
             origin = _origin_from_muscle_end(points, bones, insertion, contacts, fallbacks, units)
             if origin is not None:
@@ -619,7 +668,7 @@ def derive_muscle_attachments(scene, path=None, report=None):
                 notes.append(f"no origin patch: origin is {origin['bone']}'s point nearest the far end of the muscle ({origin['gap_mm']:.0f} mm away)")
         plans = geometry.muscle_string_plan(
             contacts, points, config["pattern"], insertion, config.get("fan", 2), unit=unit, fallbacks=fallbacks,
-            fallback_reason=fallback_reason,
+            fallback_reason=fallback_reason, fallback_source=fallback_source,
         )
         strings = []
         for index, plan in enumerate(plans):
@@ -730,9 +779,8 @@ def merge_atlas_strings(scene, review_path=None, atlas_path=None, report=None):
         surface = geometry.snap_to_surface(bone["field"], bone["matrix"], bone["matrix_inverse"], point[None])[0]
         if abs(gap) > ATLAS_REVIEW_MM:
             flags.append(f"atlas point {gap:.0f} mm from {end['bone']} before snapping")
-        if end["bone"] in estimated:
-            flags.append(f"on estimated bone {end['bone']}")
-        return {"bone": end["bone"], "point_mm": _mm(surface, units), "atlas_bone": end.get("atlas_bone"), "flags": flags}
+        info = [f"on estimated bone {end['bone']}"] if end["bone"] in estimated else []
+        return {"bone": end["bone"], "point_mm": _mm(surface, units), "atlas_bone": end.get("atlas_bone"), "flags": flags, "info": info}
 
     muscles, ligaments = [], []
     for entry in mapped["muscles"]:

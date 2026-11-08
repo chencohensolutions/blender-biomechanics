@@ -179,7 +179,7 @@ def _via_point(muscle_points, center, axis, start, end, fraction, slab, radius):
 
 
 def muscle_string_plan(contacts, muscle_points, pattern, insertion_bones=(), fan=2, unit=0.001, fallbacks=None,
-                       fallback_reason="insertion from the atlas landmark: the tendon is not in the scan"):
+                       fallback_reason="insertion from the atlas landmark: the tendon is not in the scan", fallback_source="atlas_landmark"):
     """Strings between attachment patches of one muscle.
 
     pattern "segmental": each patch connects to the patches on the next `fan`
@@ -216,8 +216,9 @@ def muscle_string_plan(contacts, muscle_points, pattern, insertion_bones=(), fan
         if not targets and fallbacks:
             for bone, point in fallbacks.items():
                 targets.append({"bone": bone, "point": np.asarray(point, dtype=np.float64), "count": 0, "spread": 0.0,
-                                "t": float((np.asarray(point) - center) @ axis), "source": "atlas_landmark"})
-            review.append(fallback_reason)
+                                "t": float((np.asarray(point) - center) @ axis), "source": fallback_source})
+            if fallback_reason:
+                review.append(fallback_reason)
         if not targets:
             return []
         for contact in contacts:

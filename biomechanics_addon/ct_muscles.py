@@ -72,10 +72,35 @@ GROUP_COLORS = {
 }
 
 
+# Z-Anatomy muscle names (lower case, parts and heads folded into their muscle, as
+# tools/ct/map_atlas_strings.py core_name does) whose attachment regions stand in for the
+# ends a CT muscle mesh does not reach (tendons are not in the scan).
+ATLAS_NAMES = {
+    "iliopsoas": ("iliopsoas", "iliacus", "psoas major"),
+    "gluteus_maximus": ("gluteus maximus",),
+    "gluteus_medius": ("gluteus medius",),
+    "gluteus_minimus": ("gluteus minimus",),
+    "latissimus_dorsi": ("latissimus dorsi",),
+    "pectoralis_major": ("pectoralis major",),
+    "serratus_anterior": ("serratus anterior",),
+    "levator_scapulae": ("levator scapulae",),
+    "rectus_abdominis": ("rectus abdominis",),
+    "external_oblique": ("external abdominal oblique",),
+    "internal_oblique": ("internal abdominal oblique",),
+    "anterior_scalene": ("scalenus anterior",),
+    "middle_scalene": ("scalenus medius",),
+    "posterior_scalene": ("scalenus posterior",),
+    "sternocleidomastoid": ("sternocleidomastoid",),
+    "trapezius": ("trapezius",),
+    "erector_spinae": ("erector spinae", "iliocostalis colli", "longissimus thoracis", "spinalis capitis"),
+}
+
+
 def config_for(muscle_key, side):
     """The table entry with `{side}` filled in; unknown muscles get a plain segmental pattern."""
     entry = dict(MUSCLES.get(muscle_key, {"pattern": "segmental", "fan": 2, "group": "deep_back"}))
     entry["insertion"] = [bone.format(side=side) for bone in entry.get("insertion", [])]
+    entry["atlas_names"] = ATLAS_NAMES.get(muscle_key, ())
     if "fallback" in entry:
         bone, landmark = entry["fallback"]
         entry["fallback"] = (bone.format(side={"left": "L", "right": "R"}.get(side, side)), landmark)
