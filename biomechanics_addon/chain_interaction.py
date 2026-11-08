@@ -54,7 +54,7 @@ STERNUM = "strenum"
 TARGET_NAME = "Biomechanics Chain Target"
 TARGET_PROPERTY = "biomechanics_chain_target"
 SETTLE_INTERVAL = 0.03
-SETTLE_THRESHOLD = 3e-5  # Blender units (0.03 mm) of maximum body movement per solve
+SETTLE_THRESHOLD_MM = 0.03  # maximum body movement per solve that counts as settled
 MAX_SETTLE_SOLVES = 150
 
 _session = None
@@ -175,7 +175,6 @@ class ChainSession:
                     sacrum.quaternion.copy(),
                     position_compliance=scene.biomechanics_chain_pelvis_hold,
                     rotation_compliance=scene.biomechanics_chain_pelvis_hold,
-                    max_position_step=0.001,
                 )
             )
         self.solver = ChainSolver(
@@ -188,6 +187,7 @@ class ChainSession:
             gravity=_gravity_vector(scene),
             muscles=muscles,
             group_count=len(self.muscle_groups),
+            length_scale=1000.0 / _units(scene),
         )
         self.constraint_count = len(constraints)
         self.muscle_count = len(muscles)
@@ -507,7 +507,7 @@ class ChainSession:
         if self.controller is not None:
             self.solver.activations[:] = np.clip(self.controller(self.state.observe()), 0.0, 1.0)
         self.solver.solve()
-        if not self.solver.is_finite() or self._runaway():
+        if not self.solver.is_finite() or self._runaway(500.0 / _units(scene)):
             raise SolverDiverged("chain solver diverged")
         if _force_colors:
             apply_force_colors(self)
@@ -538,8 +538,8 @@ class ChainSession:
                 follower.matrix_world = leader_matrix @ relative
         self.last_solve_ms = (time.perf_counter() - started) * 1000.0
 
-    def _runaway(self, limit=0.5):
-        """True when any body is more than `limit` meters from where it started."""
+    def _runaway(self, limit):
+        """True when any body is more than `limit` Blender units from where it started."""
         for name, body in self.bodies.items():
             start = self.start_matrices.get(self.objects[name])
             if start is not None and np.linalg.norm(body.position - np.array(start.translation) - body.rotation @ self.centers[name]) > limit:
@@ -764,7 +764,7 @@ def _settle():
         return None
     if _session.replay_budget is not None and _session.settle_count >= _session.replay_budget:
         return None  # the replay ran the trained episode length; hold the pose
-    if _session.last_movement <= SETTLE_THRESHOLD or _session.settle_count >= MAX_SETTLE_SOLVES:
+    if _session.last_movement * _units(scene) <= SETTLE_THRESHOLD_MM or _session.settle_count >= MAX_SETTLE_SOLVES:
         return None
     _session.settle_count += 1
     _solve_now(scene)

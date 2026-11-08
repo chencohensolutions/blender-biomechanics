@@ -11,6 +11,7 @@ from .correspondence import (
 )
 from .distance_heatmap import BIOMECHANICS_OT_toggle_distance_heatmap, is_heatmap_active
 from .atlas_import import BIOMECHANICS_OT_import_atlas_ligaments, BIOMECHANICS_OT_import_atlas_muscles
+from . import ct_rig
 from .chain_interaction import (
     BIOMECHANICS_OT_export_chain_package,
     BIOMECHANICS_OT_precompute_chain_fields,
@@ -330,6 +331,11 @@ class BIOMECHANICS_PT_chain_panel(bpy.types.Panel):
     bl_category = "Biomechanics"
     bl_parent_id = BIOMECHANICS_PT_main_panel.bl_idname
 
+    @classmethod
+    def poll(cls, context):
+        # The CT scene has its own panel; this one needs the Original/Rigid scene.
+        return not ct_rig.is_ct_scene(context.scene)
+
     def draw(self, context):
         layout = self.layout
         scene = context.scene
@@ -439,6 +445,90 @@ class BIOMECHANICS_PT_chain_panel(bpy.types.Panel):
         tuning.prop(scene, "biomechanics_chain_substeps")
         tuning.prop(scene, "biomechanics_chain_handle_compliance")
         tuning.prop(scene, "biomechanics_chain_margin_mm")
+
+
+class BIOMECHANICS_PT_ct_rig_panel(bpy.types.Panel):
+    bl_label = "CT Spine Rig"
+    bl_idname = "BIOMECHANICS_PT_ct_rig_panel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Biomechanics"
+    bl_parent_id = BIOMECHANICS_PT_main_panel.bl_idname
+
+    @classmethod
+    def poll(cls, context):
+        return ct_rig.is_ct_scene(context.scene)
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        running = ct_rig.solver_running()
+
+        box = layout.box()
+        box.label(text="Neutral pose", icon="ARMATURE_DATA")
+        stored = ct_rig.neutral_count()
+        total = len(ct_rig.neutral_objects())
+        box.label(text=f"Stored on {stored} of {total} objects", icon="CHECKMARK" if stored == total else "ERROR")
+        row = box.row(align=True)
+        if stored < total:
+            row.operator(ct_rig.BIOMECHANICS_OT_ct_store_neutral.bl_idname, text="Store Missing")
+        row.operator(ct_rig.BIOMECHANICS_OT_ct_reset_neutral.bl_idname, icon="LOOP_BACK")
+
+        box = layout.box()
+        box.label(text="Collision", icon="MESH_GRID")
+        missing = ct_rig.missing_fields(scene)
+        pairs = ct_rig.contact_pairs(scene)
+        box.operator(
+            ct_rig.BIOMECHANICS_OT_ct_precompute_fields.bl_idname,
+            text=f"Precompute Collision Fields ({len(missing)} missing)" if missing else "Rebuild Contact Graph",
+            icon="MESH_GRID",
+        )
+        box.prop(scene, "biomechanics_ct_show_pairs", text=f"{len(pairs)} contact pairs within {ct_rig.CONTACT_MM:g} mm", icon="TRIA_DOWN" if scene.biomechanics_ct_show_pairs else "TRIA_RIGHT", emboss=False)
+        if scene.biomechanics_ct_show_pairs:
+            column = box.column(align=True)
+            for a, b, gap in pairs:
+                column.label(text=f"{a.replace('vertebrae_', '')} - {b.replace('vertebrae_', '')}: {gap:.1f} mm")
+
+        box = layout.box()
+        box.label(text="Strings", icon="CURVE_PATH")
+        box.prop(scene, "biomechanics_ct_attachments_path", text="")
+        box.operator(ct_rig.BIOMECHANICS_OT_ct_derive_attachments.bl_idname, icon="FILE_REFRESH")
+        box.operator(ct_rig.BIOMECHANICS_OT_ct_build_strings.bl_idname, icon="CURVE_BEZCURVE")
+        counts = ct_rig.string_counts()
+        box.label(
+            text=f"{counts[ct_rig.COLLECTION_MUSCLE_STRINGS]} muscle, {counts[ct_rig.COLLECTION_LIGAMENTS]} ligament, "
+            f"{counts[ct_rig.COLLECTION_DISC_SPRINGS]} disc",
+            icon="DOT",
+        )
+
+        box = layout.box()
+        box.label(text="Solver (separate process)", icon="PHYSICS")
+        if not running:
+            box.operator(ct_rig.BIOMECHANICS_OT_ct_start_solver.bl_idname, icon="PLAY")
+        else:
+            row = box.row(align=True)
+            row.operator(ct_rig.BIOMECHANICS_OT_ct_stop_solver.bl_idname, text="Stop, Keep Pose", icon="PAUSE").restore = False
+            row.operator(ct_rig.BIOMECHANICS_OT_ct_stop_solver.bl_idname, text="Stop, Reset", icon="LOOP_BACK").restore = True
+            status = ct_rig.link().status()
+            column = box.column(align=True)
+            column.label(text=f"{status['bodies']} bodies, {status['constraints']} constraints, {status['muscles']} muscle strings", icon="DOT")
+            column.label(text=f"{status['solves']} solves, {status['solve_ms']:.0f} ms each" + (", settled" if status["settled"] else ""), icon="DOT")
+            column.label(text=f"Penetration {status['penetration_mm']:.2f} mm, strain {status['strain_percent']:.1f}%", icon="DOT")
+            if status["errors"]:
+                column.label(text=f"Solver diverged {status['errors']}x; start pose restored", icon="ERROR")
+            if not status["alive"]:
+                column.label(text="Solver process exited; see worker.log", icon="ERROR")
+        strength = box.row()
+        strength.enabled = not running
+        strength.prop(scene, "biomechanics_ct_muscle_strength_mm")
+        test = box.column(align=True)
+        test.enabled = running
+        test.prop_search(scene, "biomechanics_ct_test_muscle", bpy.data.collections.get("muscles") or scene.collection, "objects", text="Muscle")
+        test.prop(scene, "biomechanics_ct_test_activation", slider=True)
+        row = box.row(align=True)
+        row.prop(scene, "biomechanics_ct_deform_discs")
+        row.prop(scene, "biomechanics_ct_disc_bulge", text="Bulge")
+        box.prop(scene, "biomechanics_ct_solver_python")
 
 
 class BIOMECHANICS_PT_neural_dataset_panel(bpy.types.Panel):

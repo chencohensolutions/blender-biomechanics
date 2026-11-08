@@ -93,6 +93,7 @@ def build_solver(meta, arrays, field_cache=None, iterations=None, substeps=None,
                 int(arrays["m_group"][index]),
                 float(arrays["m_strength"][index]),
                 name=meta["muscle_names"][index],
+                rest_length=float(arrays["m_rest"][index]) if "m_rest" in arrays else None,
             )
         )
 
@@ -110,10 +111,11 @@ def build_solver(meta, arrays, field_cache=None, iterations=None, substeps=None,
         pairs.append(
             CollisionPair(
                 bodies[a],
-                arrays[f"samples_{a}"],
+                # Per-pair samples (concentrated near the joint) when the package has them.
+                arrays.get(f"pair_samples_a_{index}", arrays.get(f"samples_{a}")),
                 fields[a],
                 bodies[b],
-                arrays[f"samples_{b}"],
+                arrays.get(f"pair_samples_b_{index}", arrays.get(f"samples_{b}")),
                 fields[b],
                 margin=float(arrays["pair_margin"][index]),
             )
@@ -129,9 +131,10 @@ def build_solver(meta, arrays, field_cache=None, iterations=None, substeps=None,
                 body.quaternion.copy(),
                 position_compliance=float(hold.get("position_compliance", 1e6)),
                 rotation_compliance=float(hold["rotation_compliance"]),
-                max_position_step=0.001,
             )
         )
+    # Packages written before length_scale existed were all in meters.
+    length_scale = float(meta.get("units_per_mm", 0.001)) * 1000.0
     solver = ChainSolver(
         bodies,
         constraints,
@@ -142,6 +145,7 @@ def build_solver(meta, arrays, field_cache=None, iterations=None, substeps=None,
         gravity=meta["gravity"] if gravity is None else gravity,
         muscles=muscles,
         group_count=len(meta["muscle_groups"]),
+        length_scale=length_scale,
     )
     return solver
 
@@ -191,6 +195,7 @@ def package_from_session(session, scene_settings):
         "m_local_b": solver.m_local_b,
         "m_group": solver.m_group,
         "m_strength": solver.m_strength,
+        "m_rest": solver.m_rest,
         "pair_a": np.array([pair.body_a.index for pair in solver.collision_pairs], dtype=np.int64),
         "pair_b": np.array([pair.body_b.index for pair in solver.collision_pairs], dtype=np.int64),
         "pair_margin": np.array([pair.margin for pair in solver.collision_pairs]),

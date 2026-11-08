@@ -33,6 +33,7 @@ from .chain_interaction import (
     register_chain,
     unregister_chain,
 )
+from . import ct_rig
 from .muscle_sheets import BIOMECHANICS_OT_toggle_muscle_sheets
 from .muscle_strings import (
     BIOMECHANICS_OT_build_muscle_strings,
@@ -65,6 +66,7 @@ from .panels import (
     BIOMECHANICS_PT_correspondence_panel,
     BIOMECHANICS_PT_display_panel,
     BIOMECHANICS_PT_chain_panel,
+    BIOMECHANICS_PT_ct_rig_panel,
     BIOMECHANICS_PT_interaction_panel,
     BIOMECHANICS_PT_neural_dataset_panel,
     BIOMECHANICS_PT_main_panel,
@@ -112,12 +114,14 @@ CLASSES = (
     BIOMECHANICS_OT_toggle_force_colors,
     BIOMECHANICS_OT_import_atlas_muscles,
     BIOMECHANICS_OT_import_atlas_ligaments,
+    *ct_rig.CLASSES,
     BIOMECHANICS_PT_main_panel,
     BIOMECHANICS_PT_setup_panel,
     BIOMECHANICS_PT_display_panel,
     BIOMECHANICS_PT_correspondence_panel,
     BIOMECHANICS_PT_muscle_panel,
     BIOMECHANICS_PT_chain_panel,
+    BIOMECHANICS_PT_ct_rig_panel,
     BIOMECHANICS_PT_interaction_panel,
     BIOMECHANICS_PT_neural_dataset_panel,
     BIOMECHANICS_PT_neural_model_panel,
@@ -134,10 +138,12 @@ def register():
     register_heatmap()
     register_muscle_strings()
     register_chain()
+    ct_rig.register_ct()
 
 
 def unregister():
     shutdown_neural_training()
+    ct_rig.unregister_ct()
     unregister_chain()
     unregister_muscle_strings()
     unregister_heatmap()

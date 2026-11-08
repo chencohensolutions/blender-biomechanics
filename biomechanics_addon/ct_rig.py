@@ -1,0 +1,1466 @@
+"""Muscle-driven spine rig on the CT scene (`ct_bones.blend`).
+
+The CT scene has one copy of every bone (collection `bones`), real disc and
+muscle meshes, and no armature. This module adapts the chain solver to it:
+
+Phase 1, scene adapter
+- Neutral pose: each object's CT matrix stored once as a custom property
+  (`biomechanics_neutral_matrix`); Reset writes it back. No duplicate collections.
+- Proxies: a decimated copy (about 20 k faces) of every bone, built through a
+  temporary Decimate modifier and cached on disk; never part of the scene.
+- Distance fields: one per bone, computed from its proxy through the existing
+  field cache (`bone_fields`).
+- Contact graph: bone pairs whose surfaces come within 5 mm, both-fixed pairs dropped.
+- Solver: exported as a chain package and run in a separate process from the
+  repository's .venv (`tools/ct_solver_worker.py`), talking over shared memory
+  (`solver_ipc`); a 60 Hz main-thread timer writes the newest pose.
+
+Phase 2, strings from meshes
+- Muscle attachments where the muscle meshes touch bone, written to a reviewable
+  `muscle_attachments_ct.json` (hand corrections live there) and drawn.
+- Disc spring patterns from the disc meshes; disc meshes deform between their
+  vertebrae (shape key, so the neutral mesh stays the basis).
+- Ligament atlas strings retargeted to the CT names, ribs as bodies with their
+  costovertebral, costotransverse, and costal cartilage strings.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import date
+from pathlib import Path
+
+import bpy  # pyright: ignore[reportMissingImports]
+import numpy as np
+from mathutils import Matrix  # pyright: ignore[reportMissingImports]
+
+from . import ct_geometry as geometry
+from . import ct_names as names
+from .alignment import local_vertices
+from .bone_fields import cache_directory, compute_field_from_geometry, mesh_fingerprint
+from .chain_package import save_package
+from .chain_solver import quat_to_matrix
+from .distance_field import DistanceField
+from .ct_muscles import GROUP_COLORS, config_for
+from .ligament_atlas import MECHANICS, costal_cartilage_strings, costal_ligament_strings, pelvic_ligament_strings, spinal_ligament_strings
+from .muscle_atlas import SPINE as ATLAS_SPINE
+from .solver_ipc import H_ERROR, H_READY, H_SETTLED, H_SOLVES, QUIT, RESET, S_MOVEMENT_MM, S_PENETRATION_MM, S_SOLVE_MS, S_STRAIN_PERCENT, SharedState
+
+NEUTRAL_PROPERTY = "biomechanics_neutral_matrix"
+CONTACTS_PROPERTY = "biomechanics_ct_contacts"
+STRING_PROPERTY = "biomechanics_ct_string"
+DEFORM_KEY = "biomechanics_deform"
+DEFORM_MARK = "biomechanics_deform_created_keys"
+COLLECTION_MUSCLE_STRINGS = "ct muscle strings"
+COLLECTION_LIGAMENTS = "ct ligaments"
+COLLECTION_DISC_SPRINGS = "ct disc springs"
+STRING_COLLECTIONS = (COLLECTION_MUSCLE_STRINGS, COLLECTION_LIGAMENTS, COLLECTION_DISC_SPRINGS)
+NEUTRAL_COLLECTIONS = (names.COLLECTION_BONES, names.COLLECTION_DISCS, names.COLLECTION_CARTILAGE)
+
+PROXY_FACES = 20000
+FIELD_VOXEL_MM = 1.0
+CONTACT_MM = 5.0
+ATTACH_CONTACT_MM = 2.0
+# Segmented muscles often stop a voxel or two short of the bone; a muscle that finds too
+# few patches at 2 mm is retried at these distances (the tier used is in the JSON).
+ATTACH_CONTACT_TIERS_MM = (2.0, 3.5, 5.0)
+ATTACH_CLUSTER_MM = 6.0
+ATTACH_MIN_POINTS = 8
+MUSCLE_SAMPLE_POINTS = 120000
+DISC_BAND_MM = 2.0
+COLLISION_SAMPLES = 1200
+TICK = 1.0 / 60.0
+DISC_INTERVAL = 1.0 / 20.0
+LIGAMENT_COLOR = (0.1, 0.35, 1.0, 1.0)
+CARTILAGE_COLOR = (0.55, 0.8, 1.0, 1.0)
+DISC_COLOR = (0.95, 0.45, 0.35, 1.0)
+REPOSITORY = Path(__file__).resolve().parents[1]
+WORKER_SCRIPT = REPOSITORY / "tools" / "ct_solver_worker.py"
+
+_proxies = {}
+_fields = {}
+_link = None
+
+
+# ---------------------------------------------------------------- scene basics
+
+
+def _units(scene):
+    """Millimeters per Blender unit."""
+    return (scene.unit_settings.scale_length or 1.0) * 1000.0
+
+
+def is_ct_scene(scene=None):
+    collection = bpy.data.collections.get(names.COLLECTION_BONES)
+    return collection is not None and names.is_ct_bone_set(obj.name for obj in collection.objects)
+
+
+def collection_meshes(collection_name):
+    collection = bpy.data.collections.get(collection_name)
+    if collection is None:
+        return {}
+    return {obj.name: obj for obj in collection.objects if obj.type == "MESH"}
+
+
+def bone_objects():
+    return collection_meshes(names.COLLECTION_BONES)
+
+
+def _matrix_to_list(matrix):
+    return [float(matrix[row][column]) for row in range(4) for column in range(4)]
+
+
+def _list_to_matrix(values):
+    return Matrix([values[0:4], values[4:8], values[8:12], values[12:16]])
+
+
+def _np_matrix(matrix):
+    return np.array(matrix, dtype=np.float64)
+
+
+def _to_blender_matrix(array):
+    return Matrix([list(map(float, row)) for row in array])
+
+
+# ---------------------------------------------------------------- neutral pose
+
+
+def neutral_objects():
+    found = []
+    for collection_name in NEUTRAL_COLLECTIONS:
+        found.extend(collection_meshes(collection_name).values())
+    return found
+
+
+def neutral_count():
+    return sum(1 for obj in neutral_objects() if NEUTRAL_PROPERTY in obj)
+
+
+def store_neutral(overwrite=False):
+    """Store every bone, disc, and cartilage matrix as the neutral pose. Returns how many were written."""
+    written = 0
+    for obj in neutral_objects():
+        if overwrite or NEUTRAL_PROPERTY not in obj:
+            obj[NEUTRAL_PROPERTY] = _matrix_to_list(obj.matrix_world)
+            written += 1
+    return written
+
+
+def neutral_matrix(obj):
+    """The stored neutral matrix (numpy 4x4); the current matrix when none is stored."""
+    values = obj.get(NEUTRAL_PROPERTY)
+    if values is None:
+        return _np_matrix(obj.matrix_world)
+    return np.array(list(values), dtype=np.float64).reshape(4, 4)
+
+
+def reset_to_neutral():
+    moved = 0
+    for obj in neutral_objects():
+        values = obj.get(NEUTRAL_PROPERTY)
+        if values is None:
+            continue
+        obj.matrix_world = _list_to_matrix(list(values))
+        moved += 1
+    clear_disc_deformation()
+    return moved
+
+
+# ---------------------------------------------------------------- proxies and fields
+
+
+def _cache_path(scene, filename):
+    directory = cache_directory(scene)
+    os.makedirs(directory, exist_ok=True)
+    return os.path.join(directory, filename)
+
+
+def _mesh_triangles(mesh):
+    mesh.calc_loop_triangles()
+    vertices = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", vertices)
+    triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get("vertices", triangles)
+    return vertices.reshape(-1, 3).astype(np.float64), triangles.reshape(-1, 3)
+
+
+def proxy_geometry(obj, scene, faces=PROXY_FACES):
+    """(local vertices, triangles) of the bone's decimated proxy, cached in memory and on disk."""
+    key = (mesh_fingerprint(obj), faces)
+    cached = _proxies.get(key)
+    if cached is not None:
+        return cached
+    path = _cache_path(scene, f"{key[0]}_proxy{faces}.npz")
+    if os.path.exists(path):
+        with np.load(path) as data:
+            cached = (data["vertices"], data["triangles"])
+    else:
+        if len(obj.data.polygons) <= faces * 1.2:
+            cached = _mesh_triangles(obj.data)
+        else:
+            temporary = bpy.data.objects.new("_biomechanics_proxy", obj.data)
+            scene.collection.objects.link(temporary)
+            try:
+                modifier = temporary.modifiers.new("decimate", "DECIMATE")
+                modifier.ratio = faces / max(len(obj.data.polygons), 1)
+                depsgraph = bpy.context.evaluated_depsgraph_get()
+                evaluated = temporary.evaluated_get(depsgraph)
+                mesh = evaluated.to_mesh()
+                try:
+                    cached = _mesh_triangles(mesh)
+                finally:
+                    evaluated.to_mesh_clear()
+            finally:
+                bpy.data.objects.remove(temporary, do_unlink=True)
+        np.savez_compressed(path, vertices=cached[0], triangles=cached[1])
+    _proxies[key] = cached
+    return cached
+
+
+def field_path(obj, scene):
+    return _cache_path(scene, f"{mesh_fingerprint(obj)}_proxy{PROXY_FACES}_{FIELD_VOXEL_MM:g}mm.npz")
+
+
+def has_field(obj, scene):
+    return (mesh_fingerprint(obj), FIELD_VOXEL_MM) in _fields or os.path.exists(field_path(obj, scene))
+
+
+def bone_field(obj, scene, compute=True, report=None):
+    """The bone's signed distance field (local frame), computed from its proxy and cached."""
+    key = (mesh_fingerprint(obj), FIELD_VOXEL_MM)
+    field = _fields.get(key)
+    if field is not None:
+        return field
+    path = field_path(obj, scene)
+    if os.path.exists(path):
+        with np.load(path) as data:
+            field = DistanceField.from_npz_dict(data)
+    elif compute:
+        vertices, triangles = proxy_geometry(obj, scene)
+        field = compute_field_from_geometry(
+            vertices, [tuple(triangle) for triangle in triangles.tolist()], scene, obj.name, voxel_mm=FIELD_VOXEL_MM, report=report
+        )
+        np.savez_compressed(path, **field.to_npz_dict())
+    else:
+        return None
+    _fields[key] = field
+    return field
+
+
+def missing_fields(scene):
+    return [name for name, obj in bone_objects().items() if not has_field(obj, scene)]
+
+
+def precompute_fields(scene, only=None, report=None):
+    """Compute every missing bone field (or those named in `only`). Returns (computed, seconds)."""
+    store_neutral()
+    started = time.perf_counter()
+    computed = 0
+    for name, obj in sorted(bone_objects().items()):
+        if only is not None and name not in only:
+            continue
+        if not has_field(obj, scene):
+            computed += 1
+        bone_field(obj, scene, report=report)
+    return computed, time.perf_counter() - started
+
+
+def bone_geometry(scene, bone_names=None):
+    """{name: points, field, matrix, matrix_inverse} at the neutral pose, for ct_geometry."""
+    bones = {}
+    for name, obj in bone_objects().items():
+        if bone_names is not None and name not in bone_names:
+            continue
+        field = bone_field(obj, scene, compute=False)
+        if field is None:
+            continue
+        matrix = neutral_matrix(obj)
+        vertices, _triangles = proxy_geometry(obj, scene)
+        bones[name] = {
+            "points": geometry.transform_points(matrix, vertices),
+            "field": field,
+            "matrix": matrix,
+            "matrix_inverse": np.linalg.inv(matrix),
+        }
+    return bones
+
+
+# ---------------------------------------------------------------- contact graph
+
+
+def _both_fixed(a, b):
+    return a in names.FIXED_BASE and b in names.FIXED_BASE
+
+
+def build_contact_graph(scene):
+    """Pairs of bones within CONTACT_MM at the neutral pose; stored on the scene as JSON."""
+    missing = missing_fields(scene)
+    if missing:
+        raise ValueError(f"{len(missing)} collision fields missing; precompute them first")
+    bones = bone_geometry(scene)
+    pairs = geometry.contact_graph(bones, CONTACT_MM / _units(scene), exclude=_both_fixed)
+    rows = [[a, b, round(gap * _units(scene), 2)] for a, b, gap in pairs]
+    scene[CONTACTS_PROPERTY] = json.dumps(rows)
+    return rows
+
+
+def contact_pairs(scene):
+    raw = scene.get(CONTACTS_PROPERTY)
+    return json.loads(raw) if raw else []
+
+
+# ---------------------------------------------------------------- atlas landmarks on CT bones
+
+
+class _NamedCollection:
+    """Stand-in for the bone collection the landmark resolver names in its errors."""
+
+    name = names.COLLECTION_BONES
+
+
+def landmark_resolver():
+    """The atlas landmark resolver, fed with CT bones under their atlas names."""
+    from .muscle_strings import _LandmarkResolver
+
+    meshes = {}
+    for name, obj in bone_objects().items():
+        atlas = names.to_atlas(name)
+        if atlas is not None:
+            meshes[atlas] = [obj]
+    return _LandmarkResolver(meshes, _NamedCollection())
+
+
+def _resolve_point(resolver, atlas_bone, landmark, side):
+    """World (neutral) point of an atlas landmark on its CT bone, or raise KeyError / ValueError."""
+    ct_bone = names.to_ct(atlas_bone)
+    obj = bone_objects().get(ct_bone) if ct_bone else None
+    if obj is None:
+        raise KeyError(f"no CT bone for {atlas_bone}")
+    index = resolver.vertex_index(atlas_bone, landmark, side)
+    local = np.array(obj.data.vertices[index].co, dtype=np.float64)
+    return ct_bone, geometry.transform_points(neutral_matrix(obj), local[None])[0]
+
+
+# ---------------------------------------------------------------- muscle attachments (phase 2)
+
+
+def default_attachments_path(scene):
+    return bpy.path.abspath(scene.biomechanics_ct_attachments_path or "//muscle_attachments_ct.json")
+
+
+def _mm(point, units):
+    return [round(float(value) * units, 2) for value in point]
+
+
+ORIGIN_SEARCH_MM = 45.0
+
+
+def _origin_from_muscle_end(points, bones, insertion, contacts, fallbacks, units):
+    """An origin for a muscle with no patch off its insertion: the bone nearest the muscle's far end."""
+    center, axis = geometry.principal_axis(geometry.subsample(points, 20000))
+    along = (points - center) @ axis
+    anchors = [contact["point"] for contact in contacts if contact["bone"] in insertion] + list(fallbacks.values())
+    if not anchors:
+        return None
+    insertion_side = float(np.mean([(np.asarray(anchor) - center) @ axis for anchor in anchors]))
+    tip = along < np.percentile(along, 5) if insertion_side > 0 else along > np.percentile(along, 95)
+    end = points[tip]
+    best = None
+    for name, bone in bones.items():
+        if name in insertion:
+            continue
+        low, high = bone["points"].min(axis=0), bone["points"].max(axis=0)
+        if not geometry.bounds_overlap((end.min(axis=0), end.max(axis=0)), (low, high), ORIGIN_SEARCH_MM / units):
+            continue
+        distances = geometry.field_distance(bone["field"], bone["matrix_inverse"], end)
+        index = int(np.argmin(distances))
+        if distances[index] * units <= ORIGIN_SEARCH_MM and (best is None or distances[index] < best[0]):
+            best = (float(distances[index]), name, end[index])
+    if best is None:
+        return None
+    gap, name, point = best
+    bone = bones[name]
+    surface = geometry.snap_to_surface(bone["field"], bone["matrix"], bone["matrix_inverse"], point[None])[0]
+    return {"bone": name, "point": surface, "count": 0, "spread": 0.0, "source": "nearest_end", "gap_mm": gap * units}
+
+
+def _enough_contacts(contacts, config):
+    """Segmental muscles need patches on two bones; converging ones a patch off the insertion bones."""
+    bones = {contact["bone"] for contact in contacts}
+    if config["pattern"] == "segmental":
+        return len(bones) >= 2
+    return bool(bones - set(config["insertion"]))
+
+
+def derive_muscle_attachments(scene, path=None, report=None):
+    """Find where each muscle mesh touches bone, plan its strings, and write the review JSON."""
+    path = path or default_attachments_path(scene)
+    store_neutral()
+    units = _units(scene)
+    unit = 1.0 / units  # Blender units per mm
+    bones = bone_geometry(scene)
+    if len(bones) < len(bone_objects()):
+        raise ValueError("Precompute Collision Fields first")
+    resolver = None
+    muscles_out = {}
+    totals = {"muscles": 0, "contacts": 0, "strings": 0, "review": 0}
+    for name, obj in sorted(collection_meshes(names.COLLECTION_MUSCLES).items()):
+        key, side = names.muscle_side(name)
+        config = config_for(key, side)
+        points = geometry.subsample(geometry.transform_points(_np_matrix(obj.matrix_world), local_vertices(obj)), MUSCLE_SAMPLE_POINTS)
+        for contact_mm in ATTACH_CONTACT_TIERS_MM:
+            contacts = geometry.muscle_contacts(points, bones, contact_mm * unit, ATTACH_CLUSTER_MM * unit, ATTACH_MIN_POINTS)
+            if _enough_contacts(contacts, config):
+                break
+        notes = []
+        if contact_mm > ATTACH_CONTACT_MM:
+            notes.append(f"patches found only within {contact_mm:g} mm of bone (segmentation gap)")
+        fallbacks = {}
+        fallback_reason = ""
+        insertion = [bone for bone in config["insertion"] if bone in bones]
+        if config["pattern"] == "converge" and insertion and not any(contact["bone"] in insertion for contact in contacts):
+            if "fallback" in config:
+                atlas_bone, landmark = config["fallback"]
+                try:
+                    resolver = resolver or landmark_resolver()
+                    bone, point = _resolve_point(resolver, atlas_bone, landmark, names.SIDE_TO_ATLAS.get(side, "M"))
+                    fallbacks[bone] = point
+                    fallback_reason = f"insertion from the atlas landmark {landmark}: the tendon is not in the scan"
+                    notes.append(f"no contact on {bone}: insertion taken from the atlas landmark {landmark}")
+                except (KeyError, ValueError) as error:
+                    notes.append(f"atlas fallback failed: {error}")
+            if not fallbacks:
+                bone = insertion[0]
+                distances = geometry.field_distance(bones[bone]["field"], bones[bone]["matrix_inverse"], points)
+                nearest = points[int(np.argmin(distances))]
+                fallbacks[bone] = geometry.snap_to_surface(bones[bone]["field"], bones[bone]["matrix"], bones[bone]["matrix_inverse"], nearest[None])[0]
+                fallback_reason = f"insertion is the {bone} point nearest the muscle: no contact patch (tendon not in the scan)"
+                notes.append(f"no contact on {bone}: insertion is its point nearest the muscle ({distances.min() * units:.0f} mm away)")
+        if config["pattern"] == "converge" and config.get("origin_fallback", True) and not any(contact["bone"] not in insertion for contact in contacts):
+            origin = _origin_from_muscle_end(points, bones, insertion, contacts, fallbacks, units)
+            if origin is not None:
+                contacts.append(origin)
+                notes.append(f"no origin patch: origin is {origin['bone']}'s point nearest the far end of the muscle ({origin['gap_mm']:.0f} mm away)")
+        plans = geometry.muscle_string_plan(
+            contacts, points, config["pattern"], insertion, config.get("fan", 2), unit=unit, fallbacks=fallbacks,
+            fallback_reason=fallback_reason,
+        )
+        strings = []
+        for index, plan in enumerate(plans):
+            origin, end = plan["origin"], plan["insertion"]
+            via = []
+            for fraction, point in zip(plan["via_fractions"], plan["via"]):
+                bone = origin["bone"] if fraction < 0.5 else end["bone"]
+                if bone in bones:
+                    distance = geometry.field_distance(bones[bone]["field"], bones[bone]["matrix_inverse"], point[None])[0]
+                    if distance < 1.0 * unit:  # a via point inside bone would make the string cut through it
+                        point = geometry.snap_to_surface(bones[bone]["field"], bones[bone]["matrix"], bones[bone]["matrix_inverse"], point[None], offset=2.0 * unit)[0]
+                via.append({"bone": bone, "point_mm": _mm(point, units)})
+            strings.append(
+                {
+                    "index": index,
+                    "origin": {
+                        "bone": origin["bone"],
+                        "point_mm": _mm(origin["point"], units),
+                        "contact_points": origin["count"],
+                        "source": origin.get("source", "contact"),
+                    },
+                    "insertion": {
+                        "bone": end["bone"],
+                        "point_mm": _mm(end["point"], units),
+                        "contact_points": end.get("count", 0),
+                        "source": end.get("source", "contact"),
+                    },
+                    "via": via,
+                    "length_mm": round(float(np.linalg.norm(end["point"] - origin["point"])) * units, 1),
+                    "needs_review": plan["needs_review"]
+                    + (["origin from the bone nearest the muscle's far end: no contact patch"] if origin.get("source") == "nearest_end" else []),
+                }
+            )
+        muscles_out[name] = {
+            "muscle": key,
+            "side": side,
+            "contact_mm": contact_mm,
+            "group": config["group"],
+            "pattern": config["pattern"],
+            "insertion_bones": config["insertion"],
+            "contacts": [
+                {"bone": c["bone"], "point_mm": _mm(c["point"], units), "points": c["count"], "spread_mm": round(c["spread"] * units, 1)}
+                for c in contacts
+            ],
+            "strings": strings,
+            "notes": notes,
+        }
+        totals["muscles"] += 1
+        totals["contacts"] += len(contacts)
+        totals["strings"] += len(strings)
+        totals["review"] += sum(1 for string in strings if string["needs_review"]) + (1 if notes else 0)
+        if report is not None:
+            report(f"{name}: {len(contacts)} patches, {len(strings)} strings" + (f"; {'; '.join(notes)}" if notes else ""))
+    document = {
+        "about": (
+            "Muscle attachments of the CT scene, derived from where each muscle mesh lies within "
+            f"{ATTACH_CONTACT_MM:g} mm of a bone (retried at 3.5 and 5 mm when too few patches; see contact_mm), clustered per bone ({ATTACH_CLUSTER_MM:g} mm). Points are "
+            "millimetres in the CT world frame of the neutral pose. Edit strings here (move a point, delete a "
+            "string, change a bone); Build Strings reads this file. Strings with needs_review entries end where "
+            "the muscle belly ends because the tendon is not in the scan."
+        ),
+        "generated": date.today().isoformat(),
+        "blend": bpy.data.filepath,
+        "settings": {
+            "contact_mm": ATTACH_CONTACT_MM,
+            "contact_tiers_mm": list(ATTACH_CONTACT_TIERS_MM),
+            "cluster_mm": ATTACH_CLUSTER_MM,
+            "min_points": ATTACH_MIN_POINTS,
+            "muscle_samples": MUSCLE_SAMPLE_POINTS,
+        },
+        "totals": totals,
+        "muscles": muscles_out,
+    }
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(document, handle, indent=1)
+    return path, totals
+
+
+def muscle_specs_from_json(path, units):
+    """String specs (see _draw_string) from the review JSON."""
+    with open(path, "r", encoding="utf-8") as handle:
+        document = json.load(handle)
+    specs = []
+    for name, muscle in document["muscles"].items():
+        for string in muscle["strings"]:
+            chain = [string["origin"]] + list(string.get("via", [])) + [string["insertion"]]
+            specs.append(
+                {
+                    "kind": "muscle",
+                    "muscle": name,
+                    "group": muscle.get("group", "deep_back"),
+                    "label": f"{name} {string['index'] + 1:02d}",
+                    "points": [(point["bone"], np.array(point["point_mm"], dtype=np.float64) / units) for point in chain],
+                    "review": bool(string.get("needs_review")),
+                }
+            )
+    return specs
+
+
+# ---------------------------------------------------------------- ligaments, discs, ribs (phase 2)
+
+
+def _mechanics(key):
+    compliance, unilateral, slack = MECHANICS[key]
+    mode = "compression" if key == "disc_strut" else ("tension" if unilateral else "both")
+    return {"compliance": compliance, "slack": slack, "mode": mode}
+
+
+def ligament_specs(scene, report=None):
+    """Atlas ligament, costal, and cartilage strings resolved on the CT bones."""
+    resolver = landmark_resolver()
+    atlas_entries = (
+        spinal_ligament_strings(vertebrae=("C6", "C7") + ATLAS_SPINE)
+        + pelvic_ligament_strings()
+        + costal_ligament_strings()
+        + costal_cartilage_strings()
+    )
+    specs = []
+    skipped = []
+    for entry in atlas_entries:
+        try:
+            points = []
+            for point in entry["points"]:
+                side = point[2] if len(point) > 2 else entry["side"]
+                points.append(_resolve_point(resolver, point[0], point[1], side))
+        except (KeyError, ValueError, IndexError) as error:
+            skipped.append(f"{entry['label']} {entry['side']} {entry['name']}: {error}")
+            continue
+        side = "" if entry["side"] == "M" else f" {entry['side']}"
+        specs.append(
+            {
+                "kind": "ligament",
+                "muscle": entry["muscle"],
+                "group": entry["group"],
+                "label": f"{entry['label']}{side} {entry['name']}",
+                "points": points,
+                "compliance": entry["compliance"],
+                "slack": entry["slack"],
+                "mode": entry["mode"],
+            }
+        )
+    if report is not None and skipped:
+        report(f"{len(skipped)} atlas strings skipped (bone missing in the CT scene or empty landmark band)")
+    return specs, skipped
+
+
+def _frame(scene):
+    bones = bone_objects()
+
+    def centroid(name):
+        obj = bones[name]
+        return geometry.transform_points(neutral_matrix(obj), proxy_geometry(obj, scene)[0]).mean(axis=0)
+
+    return geometry.body_frame(centroid("sacrum"), centroid("vertebrae_T1"), centroid("femur_right"), centroid("femur_left"))
+
+
+def disc_specs(scene, report=None):
+    """Spring patterns (nucleus, strut, 6 rim springs, 12 oblique fibers) from the disc meshes."""
+    units = _units(scene)
+    anterior, _left, _superior = _frame(scene)
+    discs = collection_meshes(names.COLLECTION_DISCS)
+    specs = []
+    patterns = {}
+    for disc_name, disc in sorted(discs.items()):
+        neighbors = names.disc_neighbors(disc_name)
+        if neighbors is None:
+            continue
+        upper_name, lower_name = neighbors
+        bones = bone_geometry(scene, {upper_name, lower_name})
+        if upper_name not in bones or lower_name not in bones:
+            if report is not None:
+                report(f"{disc_name}: missing {upper_name} or {lower_name}")
+            continue
+        points = geometry.transform_points(neutral_matrix(disc), local_vertices(disc))
+        try:
+            pattern = geometry.disc_pattern(points, bones[upper_name], bones[lower_name], anterior, DISC_BAND_MM / units)
+        except ValueError as error:
+            if report is not None:
+                report(f"{disc_name}: {error}")
+            continue
+        patterns[disc_name] = (upper_name, lower_name, pattern)
+        label = disc_name.replace("disc_", "Disc ").replace("_", "-")
+
+        def add(group, mechanics, name, a, b):
+            specs.append(
+                {
+                    "kind": "disc",
+                    "muscle": f"{disc_name}_{group}",
+                    "group": group,
+                    "label": f"{label} {name}",
+                    "points": [(upper_name, a), (lower_name, b)],
+                    **_mechanics(mechanics),
+                }
+            )
+
+        add("disc_nucleus", "disc_nucleus", "nucleus", pattern["upper_center"], pattern["lower_center"])
+        add("disc_strut", "disc_strut", "strut", pattern["upper_center"], pattern["lower_center"])
+        ring = len(pattern["upper_rim"])
+        for index in range(ring):
+            add("disc_annulus", "disc_annulus", f"rim {index}", pattern["upper_rim"][index], pattern["lower_rim"][index])
+            for step in (-1, 1):
+                neighbor = (index + step) % ring
+                add("disc_fibers", "disc_fibers", f"rim {index} -> {neighbor}", pattern["upper_rim"][index], pattern["lower_rim"][neighbor])
+    return specs, patterns
+
+
+# ---------------------------------------------------------------- drawing strings
+
+
+def _material(name, color):
+    material = bpy.data.materials.get(name)
+    if material is None:
+        material = bpy.data.materials.new(name)
+    material.diffuse_color = color
+    return material
+
+
+def _spec_color(spec):
+    if spec["kind"] == "muscle":
+        return GROUP_COLORS.get(spec["group"], (0.85, 0.2, 0.2, 1.0))
+    if spec["kind"] == "disc":
+        return DISC_COLOR
+    if spec["group"] == "costal_cartilage":
+        return CARTILAGE_COLOR
+    return LIGAMENT_COLOR
+
+
+def _string_collection(name, scene):
+    collection = bpy.data.collections.get(name)
+    if collection is not None:
+        for obj in list(collection.objects):
+            data = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if data is not None and data.users == 0:
+                bpy.data.curves.remove(data)
+    else:
+        collection = bpy.data.collections.new(name)
+        scene.collection.children.link(collection)
+    return collection
+
+
+def _draw_string(collection, spec, scene, bones):
+    """A poly curve through the spec's points, each hooked to its bone so it follows the rig."""
+    units = _units(scene)
+    curve = bpy.data.curves.new(spec["label"], type="CURVE")
+    curve.dimensions = "3D"
+    curve.bevel_depth = (0.6 if spec["kind"] == "muscle" else 0.4) / units
+    curve.bevel_resolution = 1
+    spline = curve.splines.new("POLY")
+    spline.points.add(len(spec["points"]) - 1)
+    for point, (bone, neutral_point) in zip(spline.points, spec["points"]):
+        obj = bones.get(bone)
+        world = neutral_point
+        if obj is not None:
+            # Bones may not sit at neutral; carry the neutral point along with its bone.
+            delta = _np_matrix(obj.matrix_world) @ np.linalg.inv(neutral_matrix(obj))
+            world = geometry.transform_points(delta, neutral_point[None])[0]
+        point.co = (*world, 1.0)
+    obj = bpy.data.objects.new(spec["label"], curve)
+    collection.objects.link(obj)
+    material = _material(f"Biomechanics CT {spec['kind']} {spec['group']}", _spec_color(spec))
+    curve.materials.append(material)
+    obj.color = material.diffuse_color
+    for index, (bone, _point) in enumerate(spec["points"]):
+        bone_obj = bones.get(bone)
+        if bone_obj is None:
+            continue
+        hook = obj.modifiers.new(f"Hook {bone}", "HOOK")
+        hook.object = bone_obj
+        hook.vertex_indices_set([index])
+        hook.matrix_inverse = bone_obj.matrix_world.inverted()
+    stored = {key: spec[key] for key in ("kind", "muscle", "group", "label", "compliance", "slack", "mode") if key in spec}
+    stored["points"] = [[bone, _mm(point, units)] for bone, point in spec["points"]]
+    obj[STRING_PROPERTY] = json.dumps(stored)
+    return obj
+
+
+def build_strings(scene, attachments_path=None, report=None):
+    """Draw muscle strings (from the review JSON), ligaments, cartilage, and disc springs."""
+    if _link is not None:
+        stop_solver(restore=False)
+    reset_to_neutral()
+    bpy.context.view_layer.update()
+    units = _units(scene)
+    path = attachments_path or default_attachments_path(scene)
+    if not os.path.exists(path):
+        derive_muscle_attachments(scene, path, report=report)
+    muscles = muscle_specs_from_json(path, units)
+    ligaments, skipped = ligament_specs(scene, report=report)
+    discs, _patterns = disc_specs(scene, report=report)
+    bones = dict(bone_objects())
+    counts = {}
+    for collection_name, specs in (
+        (COLLECTION_MUSCLE_STRINGS, muscles),
+        (COLLECTION_LIGAMENTS, ligaments),
+        (COLLECTION_DISC_SPRINGS, discs),
+    ):
+        collection = _string_collection(collection_name, scene)
+        for spec in specs:
+            if len(spec["points"]) >= 2:
+                _draw_string(collection, spec, scene, bones)
+        counts[collection_name] = len(collection.objects)
+    return counts, skipped
+
+
+def string_specs(scene):
+    """String specs read back from the drawn curves (hand-deleted strings drop out)."""
+    units = _units(scene)
+    specs = []
+    for collection_name in STRING_COLLECTIONS:
+        collection = bpy.data.collections.get(collection_name)
+        if collection is None:
+            continue
+        for obj in collection.objects:
+            raw = obj.get(STRING_PROPERTY)
+            if not raw:
+                continue
+            spec = json.loads(raw)
+            spec["points"] = [(bone, np.array(point, dtype=np.float64) / units) for bone, point in spec["points"]]
+            specs.append(spec)
+    return specs
+
+
+def string_counts():
+    counts = {}
+    for collection_name in STRING_COLLECTIONS:
+        collection = bpy.data.collections.get(collection_name)
+        counts[collection_name] = len(collection.objects) if collection is not None else 0
+    return counts
+
+
+# ---------------------------------------------------------------- chain package
+
+
+def _body_names():
+    bones = bone_objects()
+    fixed = [name for name in names.FIXED_BASE if name in bones]
+    free = [name for name in names.FREE_BODIES if name in bones]
+    return fixed, free
+
+
+JOINT_SAMPLE_RADIUS_MM = 15.0
+RIB_CONTACT_MARGIN_MM = -1.0
+MIN_BODY_RADIUS_MM = 25.0
+MIN_LIGAMENT_REST_MM = 3.0
+
+
+def _joint_samples(points, distances, units, count=COLLISION_SAMPLES):
+    """COLLISION_SAMPLES probes of one bone for one pair: those within JOINT_SAMPLE_RADIUS_MM of the
+    other bone first (evenly thinned), topped up from the rest of the bone."""
+    near = np.flatnonzero(distances * units <= JOINT_SAMPLE_RADIUS_MM)
+    far = np.flatnonzero(distances * units > JOINT_SAMPLE_RADIUS_MM)
+    rng = np.random.default_rng(7)
+    if len(near) >= count:
+        chosen = rng.choice(near, count, replace=False)
+    else:
+        chosen = np.concatenate((near, rng.choice(far, min(len(far), count - len(near)), replace=False)))
+    return points[chosen]
+
+
+def build_package(scene, directory):
+    """Export bodies, constraints, muscles, and contact pairs of the CT rig as a chain package."""
+    units = _units(scene)
+    bones = bone_objects()
+    fixed, free = _body_names()
+    order = fixed + free
+    index_of = {name: index for index, name in enumerate(order)}
+    centers, neutral, positions, quaternions, radii, field_paths = {}, {}, [], [], [], {}
+    from .chain_solver import matrix_to_quat
+
+    for name in order:
+        obj = bones[name]
+        vertices, _triangles = proxy_geometry(obj, scene)
+        center = vertices.mean(axis=0)
+        centers[name] = center
+        neutral[name] = neutral_matrix(obj)
+        current = _np_matrix(obj.matrix_world)
+        positions.append(current[:3, :3] @ center + current[:3, 3])
+        quaternions.append(matrix_to_quat(current[:3, :3]))
+        # A partial mesh (C6 is cut by the scan) would get a tiny radius and a huge inverse
+        # inertia that lets any pull spin it; no body is treated as smaller than a vertebra.
+        radii.append(max(float(np.linalg.norm(vertices.max(axis=0) - vertices.min(axis=0))) / 2.0, MIN_BODY_RADIUS_MM / units))
+        field_paths[str(index_of[name])] = field_path(obj, scene)
+        if not os.path.exists(field_paths[str(index_of[name])]):
+            raise ValueError(f"No collision field for {name}; precompute fields first")
+
+    def attach(bone, neutral_point):
+        """(body index, body-local offset) for a point on `bone`; followers ride on their leader."""
+        body = bone if bone in index_of else names.FOLLOWERS.get(bone)
+        if body is None or body not in index_of:
+            return None
+        # A follower sits rigidly on its leader, so its neutral point is expressed in the leader's frame.
+        matrix = neutral[body]
+        local = matrix[:3, :3].T @ (neutral_point - matrix[:3, 3]) - centers[body]
+        return index_of[body], local
+
+    c_rows, c_names = [], []
+    m_rows, m_names, groups = [], [], []
+    group_index = {}
+    # Muscle Strength is the pull of a whole muscle at full activation, shared by its strings,
+    # so a muscle drawn with 66 strings does not pull 66 times harder than one with 2.
+    strings_per_muscle = {}
+    for spec in string_specs(scene):
+        if spec["kind"] == "muscle":
+            strings_per_muscle[spec["muscle"]] = strings_per_muscle.get(spec["muscle"], 0) + max(len(spec["points"]) - 1, 1)
+    for spec in string_specs(scene):
+        strength = scene.biomechanics_ct_muscle_strength_mm / units / max(strings_per_muscle.get(spec["muscle"], 1), 1)
+        attached = [attach(bone, point) for bone, point in spec["points"]]
+        if any(item is None for item in attached):
+            continue
+        for (a, local_a), (b, local_b), (_bone_a, point_a), (_bone_b, point_b) in zip(attached, attached[1:], spec["points"], spec["points"][1:]):
+            if a == b or (order[a] in fixed and order[b] in fixed):
+                continue
+            if spec["kind"] == "muscle":
+                group = group_index.setdefault(spec["muscle"], len(groups))
+                if group == len(groups):
+                    groups.append(spec["muscle"])
+                m_rows.append((a, b, local_a, local_b, group, strength, float(np.linalg.norm(point_b - point_a))))
+                m_names.append(spec["label"])
+            else:
+                rest = float(np.linalg.norm(point_b - point_a))
+                mode = spec.get("mode", "tension")
+                if mode == "tension":
+                    # Landmarks that land almost on each other (some costotransverse pairs, 0.5 mm)
+                    # make a ligament that reports 1000 % strain for a 5 mm move; give it the slack
+                    # of a short real ligament instead.
+                    rest = max(rest, MIN_LIGAMENT_REST_MM / units)
+                c_rows.append((a, b, local_a, local_b, rest, spec.get("compliance", 0.5), spec.get("slack", 0.0), {"both": 0, "tension": 1, "compression": 2}[mode]))
+                c_names.append(spec["label"])
+
+    margin = scene.biomechanics_chain_margin_mm / units
+    pairs, pair_margins = [], []
+    pair_samples = {}
+    proxies = {}
+    for a_name, b_name, _gap in contact_pairs(scene):
+        if a_name not in index_of or b_name not in index_of or _both_fixed(a_name, b_name):
+            continue
+        a, b = index_of[a_name], index_of[b_name]
+        for name in (a_name, b_name):
+            if name not in proxies:
+                proxies[name] = geometry.transform_points(neutral[name], proxy_geometry(bones[name], scene)[0])
+        field_a, field_b = bone_field(bones[a_name], scene), bone_field(bones[b_name], scene)
+        inverse_a, inverse_b = np.linalg.inv(neutral[a_name]), np.linalg.inv(neutral[b_name])
+        # Samples concentrate where the two bones meet: a long rib gets its probes at its head,
+        # not spread along its shaft where the vertebra can never reach.
+        world_a = _joint_samples(proxies[a_name], geometry.field_distance(field_b, inverse_b, proxies[a_name]), units)
+        world_b = _joint_samples(proxies[b_name], geometry.field_distance(field_a, inverse_a, proxies[b_name]), units)
+        # Bones that already touch at rest keep their rest clearance instead of being pushed apart.
+        clearance = min(
+            float(geometry.field_distance(field_b, inverse_b, world_a).min()),
+            float(geometry.field_distance(field_a, inverse_a, world_b).min()),
+        )
+        index = len(pairs)
+        pair_samples[f"pair_samples_a_{index}"] = geometry.transform_points(inverse_a, world_a) - centers[a_name]
+        pair_samples[f"pair_samples_b_{index}"] = geometry.transform_points(inverse_b, world_b) - centers[b_name]
+        pairs.append((a, b))
+        pair_margin = min(margin, max(clearance - 0.01 / units, -20.0 / units))
+        if "rib_" in a_name or "rib_" in b_name:
+            # A rib head turns inside its facets; contact that engages before the bones meet
+            # fights the costal ligaments and throws the cage off (tested with rectus abdominis).
+            pair_margin = min(pair_margin, RIB_CONTACT_MARGIN_MM / units)
+        pair_margins.append(pair_margin)
+
+    meta = {
+        "bodies": order,
+        "chain": free,
+        "base": "pelvis",
+        "top": free[-1] if free else "",
+        "units_per_mm": 1.0 / units,
+        "iterations": scene.biomechanics_chain_iterations,
+        "substeps": scene.biomechanics_chain_substeps,
+        "gravity": [0.0, 0.0, 0.0],
+        "constraint_names": c_names,
+        "muscle_names": m_names,
+        "muscle_groups": [[group, ""] for group in groups],
+        "muscle_group_labels": groups,
+        "field_paths": field_paths,
+        "holds": [],
+        "scene": "ct",
+    }
+
+    def column(rows, index, dtype=np.float64, width=None):
+        if not rows:
+            return np.zeros((0, width) if width else (0,), dtype=dtype)
+        return np.array([row[index] for row in rows], dtype=dtype)
+
+    arrays = {
+        "body_position": np.array(positions),
+        "body_quaternion": np.array(quaternions),
+        "body_mass": np.ones(len(order)),
+        "body_radius": np.array(radii),
+        "body_fixed": np.array([name in fixed for name in order]),
+        "body_center": np.array([centers[name] for name in order]),
+        "c_a": column(c_rows, 0, np.int64),
+        "c_b": column(c_rows, 1, np.int64),
+        "c_local_a": column(c_rows, 2, width=3),
+        "c_local_b": column(c_rows, 3, width=3),
+        "c_rest": column(c_rows, 4),
+        "c_compliance": column(c_rows, 5),
+        "c_slack": column(c_rows, 6),
+        "c_mode": column(c_rows, 7, np.int64),
+        "m_a": column(m_rows, 0, np.int64),
+        "m_b": column(m_rows, 1, np.int64),
+        "m_local_a": column(m_rows, 2, width=3),
+        "m_local_b": column(m_rows, 3, width=3),
+        "m_group": column(m_rows, 4, np.int64),
+        "m_strength": column(m_rows, 5),
+        "m_rest": column(m_rows, 6),
+        "pair_a": np.array([a for a, _b in pairs], dtype=np.int64),
+        "pair_b": np.array([b for _a, b in pairs], dtype=np.int64),
+        "pair_margin": np.array(pair_margins),
+    }
+    arrays.update(pair_samples)
+    save_package(directory, meta, arrays)
+    return meta, arrays
+
+
+# ---------------------------------------------------------------- disc deformation
+
+
+def _disc_deformers(scene, patterns):
+    deformers = {}
+    for disc_name, (upper, lower, pattern) in patterns.items():
+        disc = bpy.data.objects.get(disc_name)
+        if disc is None:
+            continue
+        rest_world = geometry.transform_points(neutral_matrix(disc), local_vertices(disc) if disc.data.shape_keys is None else _basis_coordinates(disc))
+        deformers[disc_name] = (upper, lower, geometry.DiscDeformer(rest_world, pattern["lower_center"], pattern["upper_center"]))
+    return deformers
+
+
+def _basis_coordinates(disc):
+    basis = disc.data.shape_keys.reference_key
+    coordinates = np.empty(len(basis.data) * 3, dtype=np.float32)
+    basis.data.foreach_get("co", coordinates)
+    return coordinates.reshape(-1, 3).astype(np.float64)
+
+
+def _deform_key(disc):
+    if disc.data.shape_keys is None:
+        disc.shape_key_add(name="Basis", from_mix=False)
+        disc[DEFORM_MARK] = True
+    key = disc.data.shape_keys.key_blocks.get(DEFORM_KEY)
+    if key is None:
+        key = disc.shape_key_add(name=DEFORM_KEY, from_mix=False)
+    key.value = 1.0
+    return key
+
+
+def clear_disc_deformation():
+    """Remove the deform shape keys the rig added (the Basis key too, when the rig created it)."""
+    for disc in collection_meshes(names.COLLECTION_DISCS).values():
+        keys = disc.data.shape_keys
+        if keys is None:
+            continue
+        key = keys.key_blocks.get(DEFORM_KEY)
+        if key is not None:
+            disc.shape_key_remove(key)
+        if disc.get(DEFORM_MARK) and disc.data.shape_keys is not None and len(disc.data.shape_keys.key_blocks) == 1:
+            disc.shape_key_remove(disc.data.shape_keys.key_blocks[0])
+            del disc[DEFORM_MARK]
+
+
+# ---------------------------------------------------------------- solver process and 60 Hz writer
+
+
+def solver_python(scene):
+    configured = bpy.path.abspath(scene.biomechanics_ct_solver_python) if scene.biomechanics_ct_solver_python else ""
+    if configured and os.path.exists(configured):
+        return configured
+    venv = REPOSITORY / ".venv" / "bin" / "python"
+    if venv.exists():
+        return str(venv)
+    return sys.executable
+
+
+class SolverLink:
+    """Blender's side of a running solver process: shared block, objects to write, deformers."""
+
+    def __init__(self, scene):
+        self.directory = _cache_path(scene, "ct_chain_package")
+        self.meta, arrays = build_package(scene, self.directory)
+        self.order = self.meta["bodies"]
+        self.fixed = set(np.array(self.order)[arrays["body_fixed"]].tolist())
+        self.centers = {name: arrays["body_center"][index] for index, name in enumerate(self.order)}
+        self.groups = [group for group, _side in self.meta["muscle_groups"]]
+        self.state = SharedState(body_count=len(self.order), group_count=len(self.groups), create=True)
+        self.state.poses[:, :3] = arrays["body_position"]
+        self.state.poses[:, 3:] = arrays["body_quaternion"]
+        self.last_seq = None
+        self.started = time.perf_counter()
+        self.frames_written = 0
+        bones = bone_objects()
+        self.start_matrices = {name: obj.matrix_world.copy() for name, obj in bones.items()}
+        for obj in collection_meshes(names.COLLECTION_CARTILAGE).values():
+            self.start_matrices[obj.name] = obj.matrix_world.copy()
+        self.followers = []
+        for follower, leader in names.FOLLOWERS.items():
+            follower_obj = bpy.data.objects.get(follower)
+            leader_obj = bones.get(leader)
+            if follower_obj is not None and leader_obj is not None and leader in self.order:
+                self.followers.append((follower_obj.name, leader, leader_obj.matrix_world.inverted() @ follower_obj.matrix_world))
+        self.deformers = {}
+        self.disc_deltas = {}
+        self.last_disc_write = 0.0
+        self.neutral_inverse = {name: np.linalg.inv(neutral_matrix(obj)) for name, obj in bones.items()}
+        if scene.biomechanics_ct_deform_discs:
+            try:
+                _specs, patterns = disc_specs(scene)
+                self.deformers = _disc_deformers(scene, patterns)
+                self.disc_inverse = {name: np.linalg.inv(_np_matrix(bpy.data.objects[name].matrix_world)) for name in self.deformers}
+            except (KeyError, ValueError) as error:
+                print(f"Biomechanics CT: disc deformation off: {error}")
+        log_path = os.path.join(self.directory, "worker.log")
+        self.log = open(log_path, "w", encoding="utf-8")
+        command = [solver_python(scene), str(WORKER_SCRIPT), "--package", self.directory, "--shm", self.state.name, "--parent", str(os.getpid())]
+        self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, cwd=str(REPOSITORY))
+        self.log_path = log_path
+
+    def alive(self):
+        return self.process.poll() is None
+
+    def set_activation(self, group, value):
+        if group not in self.groups:
+            return False
+        values = self.state.activations.copy()
+        values[self.groups.index(group)] = float(np.clip(value, 0.0, 1.0))
+        self.state.set_activations(values)
+        return True
+
+    def set_activations(self, mapping):
+        values = np.zeros(len(self.groups))
+        for group, value in mapping.items():
+            if group in self.groups:
+                values[self.groups.index(group)] = float(np.clip(value, 0.0, 1.0))
+        self.state.set_activations(values)
+
+    def reset(self):
+        self.state.activations[:] = 0.0
+        self.state.set_command(RESET)
+
+    def write_newest(self, scene):
+        """Copy the newest pose into the bone matrices; returns True when something was written."""
+        seq, poses = self.state.read_poses(self.last_seq)
+        if poses is None:
+            return False
+        self.last_seq = seq
+        bones = bone_objects()
+        written = {}
+        for index, name in enumerate(self.order):
+            if name in self.fixed:
+                continue
+            obj = bones.get(name)
+            if obj is None:
+                continue
+            rotation = quat_to_matrix(poses[index, 3:])
+            matrix = np.eye(4)
+            matrix[:3, :3] = rotation
+            matrix[:3, 3] = poses[index, :3] - rotation @ self.centers[name]
+            blender_matrix = _to_blender_matrix(matrix)
+            obj.matrix_world = blender_matrix
+            written[name] = blender_matrix
+        for follower_name, leader, relative in self.followers:
+            follower = bpy.data.objects.get(follower_name)
+            leader_matrix = written.get(leader)
+            if follower is not None and leader_matrix is not None:
+                follower.matrix_world = leader_matrix @ relative
+        now = time.perf_counter()
+        if self.deformers and scene.biomechanics_ct_deform_discs and now - self.last_disc_write >= DISC_INTERVAL:
+            # About 40 ms for all 18 discs (126 k vertices), so they refresh at 20 Hz while
+            # the bones keep the full 60 Hz.
+            self.last_disc_write = now
+            self._deform_discs(bones, scene.biomechanics_ct_disc_bulge)
+        self.frames_written += 1
+        return True
+
+    def _deform_discs(self, bones, bulge):
+        deltas = {}
+
+        def delta(bone):
+            if bone not in deltas:
+                obj = bones[bone]
+                deltas[bone] = _np_matrix(obj.matrix_world) @ self.neutral_inverse[bone]
+            return deltas[bone]
+
+        for disc_name, (upper, lower, deformer) in self.deformers.items():
+            disc = bpy.data.objects.get(disc_name)
+            if disc is None:
+                continue
+            low, up = delta(lower), delta(upper)
+            previous = self.disc_deltas.get(disc_name)
+            if previous is not None and previous[2] == bulge and np.allclose(previous[0], low, atol=1e-7) and np.allclose(previous[1], up, atol=1e-7):
+                continue  # neither vertebra moved since this disc was last written
+            self.disc_deltas[disc_name] = (low, up, bulge)
+            world = deformer.deform(low, up, bulge=bulge)
+            local = geometry.transform_points(self.disc_inverse[disc_name], world)
+            key = _deform_key(disc)
+            key.data.foreach_set("co", local.astype(np.float32).ravel())
+            disc.data.update()
+
+    def status(self):
+        header = self.state.header
+        stats = self.state.stats
+        return {
+            "alive": self.alive(),
+            "ready": bool(header[H_READY]),
+            "solves": int(header[H_SOLVES]),
+            "settled": bool(header[H_SETTLED]),
+            "errors": int(header[H_ERROR]),
+            "solve_ms": float(stats[S_SOLVE_MS]),
+            "movement_mm": float(stats[S_MOVEMENT_MM]),
+            "penetration_mm": float(stats[S_PENETRATION_MM]),
+            "strain_percent": float(stats[S_STRAIN_PERCENT]),
+            "bodies": len(self.order) - len(self.fixed),
+            "constraints": len(self.meta["constraint_names"]),
+            "muscles": len(self.meta["muscle_names"]),
+            "groups": len(self.groups),
+            "frames": self.frames_written,
+            "log": self.log_path,
+        }
+
+    def shutdown(self):
+        try:
+            self.state.set_command(QUIT)
+            self.process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+        except Exception:
+            self.process.kill()
+        self.state.close()
+        self.log.close()
+
+    def restore(self):
+        for name, matrix in self.start_matrices.items():
+            obj = bpy.data.objects.get(name)
+            if obj is not None:
+                obj.matrix_world = matrix
+
+
+def link():
+    return _link
+
+
+def solver_running():
+    return _link is not None
+
+
+def _tick():
+    global _link
+    if _link is None:
+        return None
+    scene = bpy.context.scene
+    try:
+        if _link.write_newest(scene):
+            for window in bpy.context.window_manager.windows:
+                for area in window.screen.areas:
+                    if area.type in ("VIEW_3D", "PROPERTIES"):
+                        area.tag_redraw()
+        if not _link.alive():
+            print(f"Biomechanics CT: solver process exited; see {_link.log_path}")
+            _link.shutdown()
+            _link = None
+            return None
+    except ReferenceError:
+        return TICK
+    return TICK
+
+
+def start_solver(scene):
+    global _link
+    stop_solver()
+    if not contact_pairs(scene):
+        raise ValueError("No contact pairs; run Precompute Collision Fields first")
+    _link = SolverLink(scene)
+    if not bpy.app.timers.is_registered(_tick):
+        bpy.app.timers.register(_tick, first_interval=TICK, persistent=False)
+    return _link
+
+
+def stop_solver(restore=False):
+    global _link
+    if bpy.app.timers.is_registered(_tick):
+        bpy.app.timers.unregister(_tick)
+    if _link is None:
+        return
+    current = _link
+    _link = None
+    current.shutdown()
+    if restore:
+        current.restore()
+        clear_disc_deformation()
+
+
+# ---------------------------------------------------------------- operators
+
+
+class BIOMECHANICS_OT_ct_store_neutral(bpy.types.Operator):
+    """Store the current matrix of every bone, disc, and cartilage as the neutral pose"""
+
+    bl_idname = "biomechanics.ct_store_neutral"
+    bl_label = "Store Neutral Pose"
+    bl_options = {"REGISTER", "UNDO"}
+
+    overwrite: bpy.props.BoolProperty(name="Overwrite", default=False)
+
+    @classmethod
+    def poll(cls, context):
+        return is_ct_scene(context.scene) and not solver_running()
+
+    def execute(self, context):
+        written = store_neutral(overwrite=self.overwrite)
+        self.report({"INFO"}, f"Neutral pose stored on {written} objects")
+        return {"FINISHED"}
+
+
+class BIOMECHANICS_OT_ct_reset_neutral(bpy.types.Operator):
+    """Put every bone, disc, and cartilage back at its stored neutral pose"""
+
+    bl_idname = "biomechanics.ct_reset_neutral"
+    bl_label = "Reset to Neutral"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return is_ct_scene(context.scene)
+
+    def execute(self, context):
+        if _link is not None:
+            stop_solver(restore=False)
+        moved = reset_to_neutral()
+        self.report({"INFO"}, f"Reset {moved} objects to neutral")
+        return {"FINISHED"}
+
+
+class BIOMECHANICS_OT_ct_precompute_fields(bpy.types.Operator):
+    """Build decimated proxies and signed distance fields for every CT bone, then the contact graph"""
+
+    bl_idname = "biomechanics.ct_precompute_fields"
+    bl_label = "Precompute Collision Fields"
+
+    @classmethod
+    def poll(cls, context):
+        return is_ct_scene(context.scene) and not solver_running()
+
+    def execute(self, context):
+        scene = context.scene
+        computed, seconds = precompute_fields(scene, report=print)
+        rows = build_contact_graph(scene)
+        self.report({"INFO"}, f"{computed} fields computed in {seconds:.0f} s; {len(rows)} contact pairs")
+        return {"FINISHED"}
+
+
+class BIOMECHANICS_OT_ct_derive_attachments(bpy.types.Operator):
+    """Find where each muscle mesh touches bone and write muscle_attachments_ct.json for review"""
+
+    bl_idname = "biomechanics.ct_derive_attachments"
+    bl_label = "Derive Muscle Attachments"
+
+    @classmethod
+    def poll(cls, context):
+        return is_ct_scene(context.scene) and not solver_running()
+
+    def execute(self, context):
+        try:
+            path, totals = derive_muscle_attachments(context.scene, report=print)
+        except ValueError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{totals['strings']} strings from {totals['contacts']} patches written to {path}")
+        return {"FINISHED"}
+
+
+class BIOMECHANICS_OT_ct_build_strings(bpy.types.Operator):
+    """Draw muscle strings from the attachments file, ligaments, costal cartilage, and disc springs"""
+
+    bl_idname = "biomechanics.ct_build_strings"
+    bl_label = "Build Strings"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return is_ct_scene(context.scene)
+
+    def execute(self, context):
+        try:
+            counts, skipped = build_strings(context.scene, report=print)
+        except ValueError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        for line in skipped:
+            print(f"Biomechanics CT: skipped {line}")
+        self.report(
+            {"INFO"},
+            f"{counts[COLLECTION_MUSCLE_STRINGS]} muscle strings, {counts[COLLECTION_LIGAMENTS]} ligaments, "
+            f"{counts[COLLECTION_DISC_SPRINGS]} disc springs" + (f"; {len(skipped)} skipped (see console)" if skipped else ""),
+        )
+        return {"FINISHED"}
+
+
+class BIOMECHANICS_OT_ct_start_solver(bpy.types.Operator):
+    """Start the chain solver in its own process; bones update at 60 Hz from the newest solve"""
+
+    bl_idname = "biomechanics.ct_start_solver"
+    bl_label = "Start Solver"
+
+    @classmethod
+    def poll(cls, context):
+        return is_ct_scene(context.scene) and not solver_running()
+
+    def execute(self, context):
+        try:
+            running = start_solver(context.scene)
+        except (ValueError, OSError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Solver started: {len(running.order)} bodies, {len(running.groups)} muscle groups")
+        return {"FINISHED"}
+
+
+class BIOMECHANICS_OT_ct_stop_solver(bpy.types.Operator):
+    """Stop the solver process"""
+
+    bl_idname = "biomechanics.ct_stop_solver"
+    bl_label = "Stop Solver"
+    bl_options = {"REGISTER", "UNDO"}
+
+    restore: bpy.props.BoolProperty(name="Restore Start Pose", default=False)
+
+    @classmethod
+    def poll(cls, _context):
+        return solver_running()
+
+    def execute(self, _context):
+        stop_solver(restore=self.restore)
+        return {"FINISHED"}
+
+
+def _update_test_activation(scene, _context):
+    if _link is not None and scene.biomechanics_ct_test_muscle:
+        _link.set_activations({scene.biomechanics_ct_test_muscle: scene.biomechanics_ct_test_activation})
+
+
+CLASSES = (
+    BIOMECHANICS_OT_ct_store_neutral,
+    BIOMECHANICS_OT_ct_reset_neutral,
+    BIOMECHANICS_OT_ct_precompute_fields,
+    BIOMECHANICS_OT_ct_derive_attachments,
+    BIOMECHANICS_OT_ct_build_strings,
+    BIOMECHANICS_OT_ct_start_solver,
+    BIOMECHANICS_OT_ct_stop_solver,
+)
+
+PROPERTIES = (
+    "biomechanics_ct_attachments_path",
+    "biomechanics_ct_solver_python",
+    "biomechanics_ct_deform_discs",
+    "biomechanics_ct_disc_bulge",
+    "biomechanics_ct_show_pairs",
+    "biomechanics_ct_muscle_strength_mm",
+    "biomechanics_ct_test_muscle",
+    "biomechanics_ct_test_activation",
+)
+
+
+def register_ct_properties():
+    scene = bpy.types.Scene
+    scene.biomechanics_ct_attachments_path = bpy.props.StringProperty(
+        name="Attachments File",
+        description="Reviewable muscle attachment JSON (// is the .blend folder)",
+        default="//muscle_attachments_ct.json",
+        subtype="FILE_PATH",
+    )
+    scene.biomechanics_ct_solver_python = bpy.props.StringProperty(
+        name="Solver Python",
+        description="Python that runs the solver process; empty uses the repository's .venv",
+        default="",
+        subtype="FILE_PATH",
+    )
+    scene.biomechanics_ct_deform_discs = bpy.props.BoolProperty(
+        name="Deform Discs",
+        description="Disc meshes follow both vertebrae: wedge when bent, bulge where squeezed",
+        default=True,
+    )
+    scene.biomechanics_ct_disc_bulge = bpy.props.FloatProperty(
+        name="Disc Bulge", description="Scale of the outward bulge where a disc is squeezed", default=1.0, min=0.0, soft_max=3.0
+    )
+    scene.biomechanics_ct_show_pairs = bpy.props.BoolProperty(name="Show Contact Pairs", default=False)
+    scene.biomechanics_ct_muscle_strength_mm = bpy.props.FloatProperty(
+        name="Muscle Strength",
+        description="Pull of one whole muscle at full activation, in mm per solver round, shared by its strings",
+        default=1.0,
+        min=0.0,
+        soft_max=5.0,
+    )
+    scene.biomechanics_ct_test_muscle = bpy.props.StringProperty(
+        name="Muscle", description="Muscle mesh whose activation the slider sets (test until click-to-contract)", update=_update_test_activation
+    )
+    scene.biomechanics_ct_test_activation = bpy.props.FloatProperty(
+        name="Activation", default=0.0, min=0.0, max=1.0, update=_update_test_activation
+    )
+
+
+def unregister_ct_properties():
+    for name in PROPERTIES:
+        if hasattr(bpy.types.Scene, name):
+            delattr(bpy.types.Scene, name)
+
+
+def register_ct():
+    register_ct_properties()
+
+
+def unregister_ct():
+    try:
+        stop_solver(restore=True)
+    except Exception as error:  # a reload must not leave a stray process
+        print(f"Biomechanics CT: stop on unregister failed: {error}")
+    unregister_ct_properties()

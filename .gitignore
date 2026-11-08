@@ -12,3 +12,4 @@ biomechanics_training/
 **/model/metrics.json
 **/model/*.data
 tools/.reload_request
+biomechanics_cache/

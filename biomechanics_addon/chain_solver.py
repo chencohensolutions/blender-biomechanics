@@ -41,7 +41,10 @@ the chain creep until bone contact stops it. The handle's pose constraint moves 
 sweep, so a target dragged through bone walks up to the surface and stops there
 instead of tunneling. The solve is deterministic for a given input, which makes
 it a clean ground truth for a later learned surrogate. Positions are in Blender
-units (meters).
+units. The length constants below (step caps, screening band, pose step) are in
+meters and are converted through `length_scale` (Blender units per meter, 1.0
+when the scene's unit scale is 1), so a scene built in other units keeps the same
+physical limits.
 """
 
 import numpy as np
@@ -179,9 +182,18 @@ class DistanceConstraint:
 
 
 class MuscleElement:
-    """One muscle string: pulls local_a on body_a toward local_b on body_b when active."""
+    """One muscle string: pulls local_a on body_a toward local_b on body_b when active.
 
-    def __init__(self, body_a, local_a, body_b, local_b, group, strength, name=""):
+    Active insufficiency: a string's pull fades linearly from full at INSUFFICIENCY_START
+    of its rest length to zero at INSUFFICIENCY_END, so a shortening muscle can only do
+    bounded work (an unopposed pull otherwise drags the chain past its ligaments). The
+    rest length defaults to the string's length when the solver is built.
+    """
+
+    INSUFFICIENCY_START = 0.8
+    INSUFFICIENCY_END = 0.6
+
+    def __init__(self, body_a, local_a, body_b, local_b, group, strength, name="", rest_length=None):
         self.body_a = body_a
         self.body_b = body_b
         self.local_a = np.asarray(local_a, dtype=np.float64)
@@ -189,6 +201,7 @@ class MuscleElement:
         self.group = int(group)
         self.strength = float(strength)
         self.name = name
+        self.rest_length = self.current_length() if rest_length is None else float(rest_length)
 
     def current_length(self):
         return float(np.linalg.norm(self.body_b.world_point(self.local_b) - self.body_a.world_point(self.local_a)))
@@ -197,6 +210,8 @@ class MuscleElement:
 class PoseConstraint:
     """Pull a body toward a target position and orientation with compliance."""
 
+    DEFAULT_POSITION_STEP = 0.001  # meters per sweep
+
     def __init__(
         self,
         body,
@@ -204,7 +219,7 @@ class PoseConstraint:
         target_quaternion,
         position_compliance=1e-4,
         rotation_compliance=1e-4,
-        max_position_step=0.001,
+        max_position_step=None,
         max_rotation_step=0.02,
     ):
         self.body = body
@@ -212,6 +227,7 @@ class PoseConstraint:
         self.target_quaternion = np.asarray(target_quaternion, dtype=np.float64)
         self.position_compliance = position_compliance
         self.rotation_compliance = rotation_compliance
+        # None: the solver fills in DEFAULT_POSITION_STEP converted to its length scale.
         self.max_position_step = max_position_step
         self.max_rotation_step = max_rotation_step
         self.position_lagrange = np.zeros(3)
@@ -230,8 +246,9 @@ class PoseConstraint:
             lagrange_along = float(self.position_lagrange @ normal)
             delta = (-distance - self.position_compliance * lagrange_along) / total
             step = delta * w
-            if abs(step) > self.max_position_step:
-                step = np.sign(step) * self.max_position_step
+            limit = self.DEFAULT_POSITION_STEP if self.max_position_step is None else self.max_position_step
+            if abs(step) > limit:
+                step = np.sign(step) * limit
                 delta = step / w
             self.position_lagrange += delta * normal
             body.position += step * normal
@@ -258,7 +275,9 @@ class PoseConstraint:
 class CollisionPair:
     """Samples of body_a tested against body_b's distance field, and vice versa."""
 
-    def __init__(self, body_a, samples_a, field_a, body_b, samples_b, field_b, margin=0.0, band=0.003, max_contacts=4):
+    DEFAULT_BAND = 0.003  # meters
+
+    def __init__(self, body_a, samples_a, field_a, body_b, samples_b, field_b, margin=0.0, band=None, max_contacts=4):
         self.body_a = body_a
         self.samples_a = np.asarray(samples_a, dtype=np.float64)
         self.field_a = field_a
@@ -266,7 +285,9 @@ class CollisionPair:
         self.samples_b = np.asarray(samples_b, dtype=np.float64)
         self.field_b = field_b
         self.margin = margin
-        self.band = band
+        # None: the solver fills in DEFAULT_BAND converted to its length scale.
+        self.band = self.DEFAULT_BAND if band is None else band
+        self._band_default = band is None
         self.max_contacts = max_contacts
         self.last_penetration = 0.0
         self._candidates = (self.samples_a, self.samples_b)
@@ -335,8 +356,12 @@ class ChainSolver:
         muscles=(),
         group_count=0,
         warm_start=1.0,
+        length_scale=1.0,
     ):
         self.bodies = list(bodies)
+        # Blender units per meter; scales every metric constant of the solver.
+        self.length_scale = float(length_scale)
+        self.max_linear_step = self.MAX_LINEAR_STEP * self.length_scale
         for index, body in enumerate(self.bodies):
             body.index = index
         self.distance_constraints = list(distance_constraints)
@@ -350,7 +375,17 @@ class ChainSolver:
         # position prediction under a constant acceleration); constraints then hold it.
         self.gravity = np.asarray(gravity, dtype=np.float64)
         self.warm_start = warm_start
+        self._scale_defaults()
         self._build_arrays()
+
+    def _scale_defaults(self):
+        """Convert defaulted metric constants of pairs and pose constraints to this solver's units."""
+        for pair in self.collision_pairs:
+            if getattr(pair, "_band_default", False):
+                pair.band = CollisionPair.DEFAULT_BAND * self.length_scale
+        for pose in self.pose_constraints:
+            if pose.max_position_step is None:
+                pose.max_position_step = PoseConstraint.DEFAULT_POSITION_STEP * self.length_scale
 
     def _build_arrays(self):
         constraints = self.distance_constraints
@@ -373,6 +408,7 @@ class ChainSolver:
         self.m_local_b = np.array([m.local_b for m in self.muscles]).reshape(-1, 3)
         self.m_group = np.array([m.group for m in self.muscles], dtype=np.int64)
         self.m_strength = np.array([m.strength for m in self.muscles])
+        self.m_rest = np.array([m.rest_length for m in self.muscles])
         groups = {}
         joints = []
         for index, (a, b) in enumerate(zip(self.c_a, self.c_b)):
@@ -400,9 +436,9 @@ class ChainSolver:
         scale = 1.0 / np.maximum(counts, 1.0)
         step = linear * (self.inverse_mass * scale)[:, None]
         magnitude = np.linalg.norm(step, axis=1)
-        too_far = magnitude > self.MAX_LINEAR_STEP
+        too_far = magnitude > self.max_linear_step
         if too_far.any():
-            step[too_far] *= (self.MAX_LINEAR_STEP / magnitude[too_far])[:, None]
+            step[too_far] *= (self.max_linear_step / magnitude[too_far])[:, None]
         positions += step
         angular = angular * (self.inverse_inertia * scale)[:, None]
         spin = np.linalg.norm(angular, axis=1)
@@ -459,10 +495,16 @@ class ChainSolver:
 
     def _project_group(self, positions, quaternions, members):
         index_a, index_b = self.c_a[members], self.c_b[members]
+        # Members join the same two bodies but not always in the same order, so each
+        # member uses its own ends' rotations (the first member's would be wrong for a swapped one).
         rotation_a = quat_to_matrix(quaternions[index_a[0]])
         rotation_b = quat_to_matrix(quaternions[index_b[0]])
+        swapped = index_a != index_a[0]
         point_a = self.c_local_a[members] @ rotation_a.T + positions[index_a]
         point_b = self.c_local_b[members] @ rotation_b.T + positions[index_b]
+        if swapped.any():
+            point_a[swapped] = self.c_local_a[members][swapped] @ rotation_b.T + positions[index_a[swapped]]
+            point_b[swapped] = self.c_local_b[members][swapped] @ rotation_a.T + positions[index_b[swapped]]
         delta = point_b - point_a
         length = np.linalg.norm(delta, axis=1)
         violation = length - self.c_target[members]
@@ -510,7 +552,11 @@ class ChainSolver:
         if not ok.any():
             return
         normals = delta[ok] / length[ok][:, None]
-        impulse = (magnitude[active][ok])[:, None] * normals  # on a, toward b
+        # Active insufficiency: full pull down to 0.8 of rest length, none below 0.6.
+        start, end = MuscleElement.INSUFFICIENCY_START, MuscleElement.INSUFFICIENCY_END
+        ratio = length[ok] / np.maximum(self.m_rest[active][ok], 1e-12)
+        factor = np.clip((ratio - end) / (start - end), 0.0, 1.0)
+        impulse = (magnitude[active][ok] * factor)[:, None] * normals  # on a, toward b
         offset_a = point_a[ok] - positions[index_a[ok]]
         offset_b = point_b[ok] - positions[index_b[ok]]
         indices = np.concatenate((index_a[ok], index_b[ok]))
@@ -602,6 +648,7 @@ class ChainSolver:
             body.quaternion[:] = quaternion
 
     def solve(self):
+        self._scale_defaults()  # pose constraints may have been swapped in since the last solve
         positions, quaternions = self._state()
         # A body can travel at most one pose step per sweep, so screening once per
         # substep with that allowance cannot miss a contact.
@@ -642,7 +689,8 @@ class ChainSolver:
         return max((pair.last_penetration for pair in self.collision_pairs), default=0.0)
 
     def max_strain(self, min_rest=0.003):
-        """Largest strain among constraints with a meaningful rest length."""
+        """Largest strain among constraints with a meaningful rest length (min_rest in meters)."""
+        min_rest *= self.length_scale
         return max(
             (constraint.strain() for constraint in self.distance_constraints if constraint.rest_length >= min_rest),
             default=0.0,

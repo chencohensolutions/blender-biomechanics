@@ -102,7 +102,8 @@ GROUPS = {
 
 
 def bone_kind(bone):
-    if bone in SPINE:
+    # C6/C7 exist only in the CT scene; they use the generic vertebra landmarks.
+    if bone in SPINE or bone in ("C6", "C7"):
         return "vertebra"
     if " rib " in f" {bone} ":
         return "rib"

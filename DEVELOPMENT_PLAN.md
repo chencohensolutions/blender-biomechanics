@@ -408,6 +408,96 @@ handlers, operators).
   duration, so settling is visibly choppy; the neural surrogate is the planned fix.
 
 
+### CT Spine Rig (ct_bones.blend)
+
+Panel: **CT Spine Rig** (shown when collection `bones` holds the CT skeleton; the Bone
+Chain panel hides there). Spec: the Claude Doc "Muscle-driven spine rig: architecture
+and plan". Modules: `ct_names.py` (atlas name <-> CT name map, body lists), `ct_geometry.py`
+(contact graph, clustering, attachment patches, string plans, disc patterns,
+`DiscDeformer`; bpy-free), `ct_muscles.py` (how each CT muscle mesh is strung),
+`ct_rig.py` (Blender side), `solver_ipc.py` (shared memory), `tools/ct_solver_worker.py`
+(solver process). Tests: `tests/test_ct_rig.py`.
+
+- The CT scene is in meters shown as millimeters (unit scale 1.0, display unit MM).
+  `ChainSolver(length_scale=...)` (Blender units per meter) converts the metric constants
+  (4 mm step cap, 3 mm screening band, 1 mm pose step, 3 mm strain cutoff); packages carry
+  `units_per_mm`. Settle and runaway thresholds in `chain_interaction` are in mm.
+- **Neutral pose**: the CT pose of every bone, disc, and cartilage is stored once as
+  `biomechanics_neutral_matrix` (16 floats) on the object; **Reset to Neutral** writes it
+  back and removes the disc deform keys. No duplicate collections.
+- **Precompute Collision Fields**: per bone a decimated proxy (about 20 k faces, through a
+  temporary Decimate modifier, cached as `<fingerprint>_proxy20000.npz`, never in the scene)
+  and a 1 mm signed distance field from it (`<fingerprint>_proxy20000_1mm.npz`), then the
+  contact graph: every bone pair whose proxies come within 5 mm, both-fixed pairs dropped,
+  stored as JSON in the scene property `biomechanics_ct_contacts` and listed in the panel.
+  Measured: 55 fields in about 13 minutes (Blender blocks), 72 pairs. The field cache was
+  pointed at the repo-local `biomechanics_cache/` (gitignored, about 250 MB) instead of
+  Google Drive.
+- **Derive Muscle Attachments** writes the review file (default
+  `//muscle_attachments_ct.json`): for each muscle mesh (up to 120 k vertices) the
+  vertices within 2 mm of a bone field, clustered per bone (6 mm grid linking, at least
+  8 points), each cluster snapped to the bone surface. Too few patches at 2 mm (the
+  segmentation stops a voxel short) retries at 3.5 and 5 mm (`contact_mm` per muscle).
+  Strings: "segmental" muscles join each patch to the next 2-3 bones along the muscle's
+  principal axis; "converge" muscles join every patch to the nearest insertion patch.
+  A missing insertion (tendon not in the scan) comes from an atlas landmark (iliopsoas:
+  lesser trochanter; glutei: trochanters) or the insertion bone's point nearest the
+  muscle; a missing origin from the bone nearest the muscle's far end (not for
+  sternocleidomastoid, whose mastoid is absent). Via points (one above 25 mm, two above
+  60 mm) are muscle-vertex centroids near the straight line, pushed out of bone, riding on
+  the origin bone in the first half and the insertion bone in the second. Every guessed
+  end is listed in `needs_review`. First run: 39 muscles, 191 patches, 273 strings.
+  Hand corrections go in the JSON; **Build Strings** reads it (derives it only if absent).
+- **Build Strings** draws three collections of hooked poly curves: `ct muscle strings`
+  (group colors), `ct ligaments` (blue; costal cartilage light blue), `ct disc springs`.
+  Ligaments are the atlas strings resolved on the CT bones through `_LandmarkResolver`
+  under atlas names (spinal ligaments now include C6-C7 and C7-T1 via
+  `spinal_ligament_strings(vertebrae=...)`; `bone_kind` accepts C6/C7), plus pelvic,
+  costovertebral (radiate, costotransverse) and costal cartilage strings: 289 drawn, 1
+  skipped (flavum on the partial C6). Discs come from the 18 disc meshes: the vertices
+  within 2 mm of the closest approach to each vertebra are its endplate faces; the
+  nucleus/strut join the face centers (snapped to bone), six rim points per face are the
+  extreme face vertices in six directions around the disc axis, plus 12 oblique fibers:
+  360 springs with the atlas `MECHANICS`. String data lives in `biomechanics_ct_string`
+  on each curve (points in neutral mm); deleting a curve drops it from the solver.
+- **Solver**: **Start Solver** exports a chain package to `<cache>/ct_chain_package`
+  (fixed: sacrum, hips, femurs; free: L5-C6, sternum, 24 ribs = 44 bodies; clavicles ride
+  on the sternum, scapulae/humeri on T4, costal cartilage 1 on rib 1), creates the shared
+  block, and starts `tools/ct_solver_worker.py` with the repository .venv Python (setting:
+  Solver Python). The worker uses `chain_solver_fast.FastSolver` (Numba, owned by the
+  phase 3-4 work; about 11 ms per solve on this chain) and falls back to the NumPy solver
+  (about 1 s per solve). A 60 Hz timer copies the newest pose into the bone matrices,
+  followers, and disc shape keys. The worker settles at 0.01 mm per solve, restores the
+  start pose when a body runs more than 150 mm away, and exits when Blender dies.
+  The Muscle field + Activation slider are a test hook until click-to-contract (phase 3).
+- **Muscles in the package**: one activation group per muscle mesh (30 groups reach a
+  free body); **Muscle Strength** (default 1 mm per round) is the pull of a whole muscle,
+  shared by its string segments. Active insufficiency (`MuscleElement.INSUFFICIENCY_START`
+  0.8 / `_END` 0.6 of rest length, package array `m_rest`) fades a string's pull as it
+  shortens; it applies to the old scene's chain too.
+- **Contacts in the package**: per-pair probes (`pair_samples_a_{i}` / `_b_{i}`, read by
+  `build_solver` before `samples_{body}`): 1,200 per side, taken first from within 15 mm
+  of the other bone. Rib pairs use a contact margin of -1 mm: with the usual +0.3 mm the
+  rib heads turning in their facets fought the costal ligaments and full right rectus
+  abdominis threw the cage off (T1 +370 mm). Body radius is at least 25 mm (the partial C6,
+  9.9 mm, got 40x the inverse inertia and spun off under trapezius and levator scapulae),
+  and tension ligaments get a rest length of at least 3 mm (some costotransverse landmarks
+  are 0.5 mm apart). With these, every one of the 30 groups at full activation settles or
+  stays bounded headless (largest: left rectus abdominis, sternum 49 mm; left latissimus,
+  rib 11 32 mm). Spinal motion is small: erector spinae moves rib 12 by 6-9 mm but T1 by
+  0.2 mm, which needs a look before tuning (strength, rigid disc struts, or strings that
+  run vertebra to vertebra and cancel).
+- **Disc deformation** (Deform Discs, Bulge): each disc vertex blends the two vertebra
+  transforms by its smoothstep height between the endplate centers; where the local column
+  height drops to r of rest, the vertex moves away from the axis by 1/sqrt(r) - 1 of its
+  radius, tapered by sin(pi t) so the endplates stay on bone. Written into a shape key
+  `biomechanics_deform` (Basis stays the CT mesh); Reset/Stop, Reset remove it. All 18 discs
+  (126 k vertices) cost about 40 ms in Blender's NumPy plus the shape key write, so discs
+  refresh at 20 Hz and only when a neighboring vertebra moved; bones keep 60 Hz. Moving the
+  disc math into the worker or onto native modifiers is the next speed step.
+- `chain_solver._project_group` fix: members of one pair group can have a/b swapped; each
+  member now uses its own ends' rotations (the first member's were used for all).
+
 ### Atlas Completion (scene data, not add-on code)
 
 The scan contains T01-L5, ribs, sternum, sacrum, hip bones, and proximal femurs.
@@ -1263,6 +1353,13 @@ State at handoff (2026-10-25):
   (`reference_check.json` scores the axial-only and fused runs on one yardstick). CT
   next priorities (thoracic disc heights, muscles, second-scan comparison against
   `RUN/nni_fused/meshes`) are listed under CT Bone Extraction.
+
+- CT spine rig (2026-11-08, phases 1-2 of the muscle-driven rig plan): see CT Spine Rig.
+  The live Blender file was `spine/ct_bones-backup.blend`, unsaved, with neutral matrices
+  stored, contact graph built, strings drawn, and the field cache set to the repo-local
+  `biomechanics_cache/`. The review file is `spine/muscle_attachments_ct.json`. Phase 3
+  (click-to-contract modal operator, visual shortening) is next; the compiled solver and the
+  learned joint limits (`chain_solver_fast.py`, `joint_limits.py`) come from the phase 3-4 work.
 
 Next steps, in order:
 

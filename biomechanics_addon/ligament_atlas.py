@@ -228,11 +228,16 @@ def _rib(level, side):
     return f"T{level:02d} rib {side}"
 
 
-def _segments_with_sacrum():
-    """(upper, lower, lower landmarks) for every disc level including L5-S1."""
-    for upper, lower in ADJACENT_VERTEBRAE:
+def _segments_with_sacrum(vertebrae=None):
+    """(upper, lower, lower landmarks) for every disc level including L5-S1.
+
+    vertebrae: top-to-bottom vertebra names ending in L5 (default T01 ... L5); the CT
+    scene passes C6, C7, T01 ... L5.
+    """
+    vertebrae = SPINE if vertebrae is None else tuple(vertebrae)
+    for upper, lower in zip(vertebrae, vertebrae[1:]):
         yield upper, lower, "vertebra"
-    yield "L5", "sacrum", "sacrum"
+    yield vertebrae[-1], "sacrum", "sacrum"
 
 
 def disc_strings():
@@ -270,9 +275,9 @@ def disc_strings():
     return entries
 
 
-def spinal_ligament_strings():
+def spinal_ligament_strings(vertebrae=None):
     entries = []
-    segments = list(_segments_with_sacrum())
+    segments = list(_segments_with_sacrum(vertebrae))
     longitudinal_anterior = []
     longitudinal_posterior = []
     supraspinous = []

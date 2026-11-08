@@ -1,0 +1,152 @@
+#!/usr/bin/env python
+"""Out-of-process chain solver for the CT rig.
+
+Blender starts this with the repository's .venv Python:
+
+    .venv/bin/python tools/ct_solver_worker.py --package <dir> --shm <name> [--parent <pid>]
+
+It loads the chain package Blender exported (bodies, ligament and disc strings,
+muscles, contact pairs and their distance fields), attaches to the shared block
+Blender created (`solver_ipc.SharedState`), and loops: whenever the activations
+or the command changed, or the chain is still moving, it runs one solve and
+publishes the poses. It runs outside Blender's interpreter lock and Python
+version, so the UI never waits for a solve. With numba installed it uses the
+compiled twin (`chain_solver_fast.FastSolver`); otherwise the NumPy reference.
+"""
+
+import argparse
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _addon_import import load_addon_module  # noqa: E402
+
+chain_package = load_addon_module("chain_package")
+ipc = load_addon_module("solver_ipc")
+
+SETTLE_MM = 0.01  # maximum body movement per solve that counts as settled
+MAX_SETTLE_SOLVES = 400
+# A body this far from its start pose means the solve blew up, not that a muscle won:
+# the pose is restored and the worker waits for new input.
+RUNAWAY_MM = 150.0
+IDLE_SLEEP = 0.002
+
+
+def poses_of(solver):
+    return np.array([[*body.position, *body.quaternion] for body in solver.bodies])
+
+
+def restore(solver, start):
+    for body, pose in zip(solver.bodies, start):
+        body.position[:] = pose[:3]
+        body.quaternion[:] = pose[3:]
+    solver.reset_warm_start()
+
+
+def parent_alive(pid):
+    if pid is None:
+        return True
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--package", required=True)
+    parser.add_argument("--shm", required=True)
+    parser.add_argument("--parent", type=int, default=None)
+    args = parser.parse_args()
+
+    meta, arrays = chain_package.load_package(args.package)
+    solver = chain_package.build_solver(meta, arrays)
+    step = solver.solve
+    try:
+        fast = load_addon_module("chain_solver_fast").FastSolver(solver)
+        step = fast.solve
+        print("worker: compiled solver (numba)", flush=True)
+    except (ImportError, FileNotFoundError) as error:
+        print(f"worker: NumPy solver ({error})", flush=True)
+    mm_per_unit = 1.0 / float(meta.get("units_per_mm", 0.001))
+    state = ipc.SharedState(name=args.shm)
+    if state.body_count != len(solver.bodies) or state.group_count != len(solver.activations):
+        raise SystemExit(f"shared block is {state.body_count} bodies / {state.group_count} groups, package is "
+                         f"{len(solver.bodies)} / {len(solver.activations)}")
+    start = poses_of(solver)
+    state.write_poses(start)
+    state.header[ipc.H_READY] = 1
+    print(f"worker: {len(solver.bodies)} bodies, {len(solver.distance_constraints)} constraints, "
+          f"{len(solver.muscles)} muscle strings, {len(solver.collision_pairs)} pairs", flush=True)
+
+    seen_input = -1
+    settle_count = 0
+    settled = False
+    last_parent_check = time.monotonic()
+    try:
+        while True:
+            state.header[ipc.H_HEARTBEAT] += 1
+            now = time.monotonic()
+            if now - last_parent_check > 1.0:
+                last_parent_check = now
+                if not parent_alive(args.parent):
+                    print("worker: Blender is gone, exiting", flush=True)
+                    break
+            input_seq = int(state.header[ipc.H_INPUT_SEQ])
+            command = int(state.header[ipc.H_COMMAND])
+            if command == ipc.QUIT:
+                break
+            if input_seq != seen_input:
+                seen_input = input_seq
+                solver.activations[:] = np.clip(state.activations, 0.0, 1.0)
+                if command == ipc.RESET:
+                    restore(solver, start)
+                    state.write_poses(start)
+                    state.header[ipc.H_COMMAND] = ipc.RUN
+                settle_count = 0
+                settled = False
+            if command == ipc.PAUSE or settled:
+                state.header[ipc.H_SETTLED] = int(settled)
+                time.sleep(IDLE_SLEEP)
+                continue
+            before = poses_of(solver)
+            started = time.perf_counter()
+            step()
+            elapsed = (time.perf_counter() - started) * 1000.0
+            after = poses_of(solver)
+            runaway = float(np.linalg.norm(after[:, :3] - start[:, :3], axis=1).max()) * mm_per_unit
+            if not solver.is_finite() or runaway > RUNAWAY_MM:
+                print(f"worker: solver diverged (a body {runaway:.0f} mm from start); restoring the start pose", flush=True)
+                restore(solver, start)
+                state.header[ipc.H_ERROR] += 1
+                state.write_poses(start)
+                settled = True
+                state.header[ipc.H_SETTLED] = 1
+                continue
+            movement = float(np.linalg.norm(after[:, :3] - before[:, :3], axis=1).max()) * mm_per_unit
+            settle_count += 1
+            settled = movement <= SETTLE_MM or settle_count >= MAX_SETTLE_SOLVES
+            stats = np.zeros(ipc.STAT_SLOTS)
+            stats[ipc.S_SOLVE_MS] = elapsed
+            stats[ipc.S_MOVEMENT_MM] = movement
+            stats[ipc.S_PENETRATION_MM] = solver.max_penetration() * mm_per_unit
+            stats[ipc.S_STRAIN_PERCENT] = solver.max_strain() * 100.0
+            state.write_poses(after, stats)
+            state.header[ipc.H_SOLVES] += 1
+            state.header[ipc.H_SETTLED] = int(settled)
+    except Exception:
+        traceback.print_exc()
+        state.header[ipc.H_ERROR] += 1
+        raise
+    finally:
+        state.close()
+
+
+if __name__ == "__main__":
+    main()

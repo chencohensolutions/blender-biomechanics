@@ -80,10 +80,18 @@ def _polygon_indices(mesh):
 
 def compute_field(obj, scene, voxel_mm=DEFAULT_VOXEL_MM, padding_mm=DEFAULT_PADDING_MM, report=None):
     """Compute the signed distance field of obj's mesh in its local frame."""
-    mesh = obj.data
+    return compute_field_from_geometry(
+        local_vertices(obj), _polygon_indices(obj.data), scene, obj.name, voxel_mm=voxel_mm, padding_mm=padding_mm, report=report
+    )
+
+
+def compute_field_from_geometry(vertices, polygons, scene, label, voxel_mm=DEFAULT_VOXEL_MM, padding_mm=DEFAULT_PADDING_MM, report=None):
+    """Signed distance field of a surface given as local vertices (N, 3) and polygon index tuples.
+
+    Used directly for decimated proxies, whose geometry never exists as a scene object.
+    """
     units = _millimeters_per_unit(scene)
-    vertices = local_vertices(obj)
-    polygons = _polygon_indices(mesh)
+    vertices = np.asarray(vertices, dtype=np.float64)
     tree = BVHTree.FromPolygons([Vector(v) for v in vertices], polygons, all_triangles=False)
 
     origin, voxel, shape = grid_spec(vertices.min(axis=0), vertices.max(axis=0), voxel_mm / units, padding_mm / units)
@@ -94,14 +102,17 @@ def compute_field(obj, scene, voxel_mm=DEFAULT_VOXEL_MM, padding_mm=DEFAULT_PADD
     window_manager = bpy.context.window_manager
     window_manager.progress_begin(0, 100)
     started = time.perf_counter()
+    find_nearest = tree.find_nearest
     try:
         chunk = max(1, len(points) // 100)
         for start in range(0, len(points), chunk):
-            for index in range(start, min(start + chunk, len(points))):
-                point = Vector(points[index])
-                location, normal, _face, distance = tree.find_nearest(point)
+            stop = min(start + chunk, len(points))
+            for index, point in enumerate(points[start:stop].tolist(), start):
+                location, normal, _face, distance = find_nearest(point)
                 unsigned[index] = distance
-                normal_dot[index] = (point - location).dot(normal)
+                normal_dot[index] = (
+                    (point[0] - location[0]) * normal[0] + (point[1] - location[1]) * normal[1] + (point[2] - location[2]) * normal[2]
+                )
             window_manager.progress_update(int(100 * start / len(points)))
     finally:
         window_manager.progress_end()
@@ -110,7 +121,7 @@ def compute_field(obj, scene, voxel_mm=DEFAULT_VOXEL_MM, padding_mm=DEFAULT_PADD
     field = DistanceField(origin, voxel, values)
     if report is not None:
         report(
-            f"{obj.name}: {shape[0]}x{shape[1]}x{shape[2]} cells at {voxel * units:.2f} mm "
+            f"{label}: {shape[0]}x{shape[1]}x{shape[2]} cells at {voxel * units:.2f} mm "
             f"in {time.perf_counter() - started:.1f} s"
         )
     return field
