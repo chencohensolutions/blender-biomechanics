@@ -505,6 +505,9 @@ class BIOMECHANICS_PT_ct_rig_panel(bpy.types.Panel):
         box.label(text="Solver (separate process)", icon="PHYSICS")
         if not running:
             box.operator(ct_rig.BIOMECHANICS_OT_ct_start_solver.bl_idname, icon="PLAY")
+            ended = ct_rig.last_exit()
+            if ended is not None:
+                _wrapped_labels(box, ended["text"], "ERROR", context)
         else:
             row = box.row(align=True)
             row.operator(ct_rig.BIOMECHANICS_OT_ct_stop_solver.bl_idname, text="Stop, Keep Pose", icon="PAUSE").restore = False

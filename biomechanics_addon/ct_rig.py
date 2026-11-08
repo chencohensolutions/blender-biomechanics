@@ -1211,7 +1211,8 @@ def _tick():
                     if area.type in ("VIEW_3D", "PROPERTIES"):
                         area.tag_redraw()
         if not _link.alive():
-            print(f"Biomechanics CT: solver process exited; see {_link.log_path}")
+            _record_exit(_link)
+            print(f"Biomechanics CT: {_last_exit['text']}")
             _link.shutdown()
             _link = None
             return None
@@ -1220,9 +1221,68 @@ def _tick():
     return TICK
 
 
+_last_exit = None
+
+
+def _record_exit(dead_link):
+    """Remember why the solver process ended, for the panel (a crash writes nothing to the log)."""
+    global _last_exit
+    code = dead_link.process.poll()
+    seconds = time.perf_counter() - dead_link.started
+    if code is not None and code < 0:
+        reason = f"killed by signal {-code}" + (" (segmentation fault)" if code == -11 else "")
+    else:
+        reason = f"exit code {code}"
+    _last_exit = {"code": code, "seconds": seconds, "text": f"Solver process ended after {seconds:.0f} s: {reason}; see worker.log"}
+
+
+def last_exit():
+    return _last_exit
+
+
+def _stray_workers(directory):
+    """PIDs of solver processes still running on this package (an earlier start, or a reload)."""
+    try:
+        found = subprocess.run(["pgrep", "-f", f"ct_solver_worker.py --package {directory}"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [int(pid) for pid in found.stdout.split() if pid.strip().isdigit() and int(pid) != os.getpid()]
+
+
+def _stop_strays(scene):
+    """Two workers starting together corrupt the shared compile cache; end any leftover first."""
+    import signal
+
+    pids = _stray_workers(_cache_path(scene, "ct_chain_package"))
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.perf_counter() + 3.0
+    while pids and time.perf_counter() < deadline:
+        pids = [pid for pid in pids if _pid_alive(pid)]
+        time.sleep(0.05)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
 def start_solver(scene):
-    global _link
+    global _link, _last_exit
     stop_solver()
+    _stop_strays(scene)
+    _last_exit = None
     if not contact_pairs(scene):
         raise ValueError("No contact pairs; run Precompute Collision Fields first")
     _link = SolverLink(scene)
