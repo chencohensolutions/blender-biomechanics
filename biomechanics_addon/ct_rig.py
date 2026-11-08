@@ -853,6 +853,9 @@ def muscle_specs_from_json(path, units):
                     "label": f"{name} {string['index'] + 1:02d}",
                     "points": [(point["bone"], np.array(point["point_mm"], dtype=np.float64) / units) for point in chain],
                     "review": bool(string.get("needs_review")),
+                    # CT muscles already run through their own mesh's via points, which may lie
+                    # farther than FOLLOW_BODY_MM from bone (the erector bulk): no follow rule.
+                    "follow_body": False,
                 }
             )
     return specs
@@ -1050,6 +1053,165 @@ def _draw_string(collection, spec, scene, bones):
     return obj
 
 
+WRAP_CLEARANCE_MM = 2.5  # a string closer than this to a bone it does not attach to there gets a via point
+WRAP_SAMPLES = 40
+WRAP_MAX_VIAS = 6
+FOLLOW_BODY_MM = 14.0  # every string sample stays within this of some bone ...
+FOLLOW_OFFSET_MM = 5.0  # ... else it gets a via point this far off the nearest bone
+
+
+# Retinaculum pulleys: long tendons to the foot and hand turn at the ankle and wrist instead of
+# cutting straight across. (name words, pulley bone stem, direction in the atlas frame before
+# the side's mirror: x = lateral, y = posterior, z = up; the atlas stands in anatomical position)
+PULLEYS = (
+    ("foot", ("flexor", "tibialis posterior"), "tibia", (-0.6, 0.8, 0.0)),  # behind the medial malleolus
+    ("foot", ("fibularis longus", "fibularis brevis"), "fibula", (0.6, 0.8, 0.0)),  # behind the lateral malleolus
+    ("foot", ("extensor", "tibialis anterior", "fibularis tertius"), "tibia", (0.2, -1.0, 0.0)),  # front of the ankle
+    ("hand", ("flexor", "palmaris", "pronator"), "radius", (0.0, -1.0, 0.0)),  # palmar wrist
+    ("hand", ("extensor", "abductor pollicis longus"), "radius", (0.0, 1.0, 0.0)),  # dorsal wrist
+)
+PULLEY_DISTAL_FRACTION = 0.12
+PULLEY_LIFT_MM = 3.0
+
+
+def _pulley_point(bone_obj, direction_atlas, side, units):
+    """Point just off the distal end of a long bone, toward an anatomical direction (atlas frame)."""
+    fit = bone_obj.get(FIT_PROPERTY)
+    vertices = geometry.transform_points(neutral_matrix(bone_obj), local_vertices(bone_obj))
+    if fit:
+        matrix = np.array(list(fit), dtype=np.float64).reshape(4, 4)
+        rotation = matrix[:3, :3] / np.cbrt(abs(np.linalg.det(matrix[:3, :3])))
+    else:
+        rotation = np.eye(3)
+    lateral = 1.0 if side == "left" else -1.0  # atlas +x is the patient's left
+    direction = np.array([direction_atlas[0] * lateral, direction_atlas[1], direction_atlas[2]])
+    direction = rotation @ (direction / np.linalg.norm(direction))
+    up = rotation @ np.array([0.0, 0.0, 1.0])
+    height = vertices @ up
+    distal = vertices[height <= np.quantile(height, PULLEY_DISTAL_FRACTION)]
+    point = distal[int(np.argmax(distal @ direction))]
+    return point + direction * (PULLEY_LIFT_MM / units)
+
+
+def add_pulleys(specs, units, report=None):
+    """Insert a retinaculum via point for each long foot or hand tendon (see PULLEYS)."""
+    bones = bone_objects()
+    cache = {}
+    added = 0
+    for spec in specs:
+        if spec.get("kind") != "muscle" or len(spec["points"]) != 2:
+            continue
+        (origin_bone, _o), (insertion_bone, _i) = spec["points"]
+        name = spec["muscle"].replace("_", " ")
+        side = "left" if spec["muscle"].endswith("_left") else "right"
+        for target, words, stem, direction in PULLEYS:
+            if not insertion_bone.startswith(target) or not any(word in name for word in words):
+                continue
+            pulley_bone = f"{stem}_{side}"
+            if pulley_bone not in bones or origin_bone == insertion_bone or origin_bone.startswith(target):
+                break
+            key = (pulley_bone, direction)
+            if key not in cache:
+                cache[key] = _pulley_point(bones[pulley_bone], direction, side, units)
+            spec["points"] = [spec["points"][0], (pulley_bone, cache[key]), spec["points"][1]]
+            added += 1
+            break
+    if report is not None:
+        report(f"added {added} ankle and wrist pulleys")
+    return added
+
+
+def wrap_specs(specs, bones, units, report=None):
+    """Route strings around bones: wherever a segment passes through (or within WRAP_CLEARANCE_MM
+    of) a bone, insert a via point on that bone's surface, lifted to the clearance, and check the
+    two new segments again (up to WRAP_MAX_VIAS per string).
+
+    A via point rides on the bone it wraps, as a tendon running behind the medial malleolus or
+    over the femoral condyles does, so the muscle's pull also presses on that bone. Samples
+    near a segment's own ends are ignored on the end's bone (the string attaches there).
+    """
+    clearance = WRAP_CLEARANCE_MM / units
+    end_skip = 6.0 / units
+    boxes = {name: (bone["points"].min(axis=0) - clearance, bone["points"].max(axis=0) + clearance) for name, bone in bones.items()}
+
+    def worst_hit(bone_a, a, bone_b, b):
+        t = np.linspace(0.0, 1.0, WRAP_SAMPLES)[1:-1]
+        samples = a[None] + t[:, None] * (b - a)[None]
+        length = float(np.linalg.norm(b - a))
+        best = None
+        for name, (low, high) in boxes.items():
+            inside_box = np.all((samples >= low) & (samples <= high), axis=1)
+            if not inside_box.any():
+                continue
+            distances = np.full(len(samples), np.inf)
+            distances[inside_box] = geometry.field_distance(bones[name]["field"], bones[name]["matrix_inverse"], samples[inside_box])
+            if name == bone_a:
+                distances[t * length < end_skip] = np.inf
+            if name == bone_b:
+                distances[(1.0 - t) * length < end_skip] = np.inf
+            index = int(np.argmin(distances))
+            if distances[index] < clearance and (best is None or distances[index] < best[0]):
+                best = (float(distances[index]), name, samples[index])
+        return best
+
+    follow = FOLLOW_BODY_MM / units
+
+    def farthest_gap(a, b):
+        """The sample of a segment farthest from every bone, when it is more than FOLLOW_BODY_MM away."""
+        t = np.linspace(0.0, 1.0, WRAP_SAMPLES)[1:-1]
+        samples = a[None] + t[:, None] * (b - a)[None]
+        nearest = np.full(len(samples), np.inf)
+        owner = np.full(len(samples), "", dtype=object)
+        for name, (low, high) in boxes.items():
+            near_box = np.all((samples >= low - follow) & (samples <= high + follow), axis=1)
+            if not near_box.any():
+                continue
+            distances = np.full(len(samples), np.inf)
+            distances[near_box] = geometry.field_distance(bones[name]["field"], bones[name]["matrix_inverse"], samples[near_box])
+            closer = distances < nearest
+            nearest[closer] = distances[closer]
+            owner[closer] = name
+        index = int(np.argmax(nearest))
+        if nearest[index] <= follow or not owner[index]:
+            return None
+        return owner[index], samples[index]
+
+    wrapped = 0
+    for spec in specs:
+        if spec.get("kind") != "muscle":
+            continue
+        points = list(spec["points"])
+        added = 0
+        segment = 0
+        while segment < len(points) - 1 and added < WRAP_MAX_VIAS:
+            (bone_a, a), (bone_b, b) = points[segment], points[segment + 1]
+            hit = worst_hit(bone_a, a, bone_b, b)
+            if hit is not None:
+                _distance, name, sample = hit
+                bone = bones[name]
+                via = geometry.snap_to_surface(bone["field"], bone["matrix"], bone["matrix_inverse"], sample[None], offset=clearance * 1.2)[0]
+            else:
+                # A muscle lies on its bones: a segment that strays more than FOLLOW_BODY_MM from every
+                # bone (across the front of a joint, through empty space) is pulled to FOLLOW_OFFSET_MM
+                # off the bone nearest to its farthest point.
+                gap = farthest_gap(a, b) if spec.get("follow_body") == "wrap" else None  # string_routing.hug_specs does this pass
+                if gap is None:
+                    segment += 1
+                    continue
+                name, sample = gap
+                bone = bones[name]
+                via = geometry.snap_to_surface(bone["field"], bone["matrix"], bone["matrix_inverse"], sample[None], offset=FOLLOW_OFFSET_MM / units)[0]
+            points.insert(segment + 1, (name, via))
+            added += 1
+        if added:
+            spec["points"] = points
+            spec["wrapped"] = added
+            wrapped += 1
+    if report is not None:
+        report(f"wrapped {wrapped} muscle strings around bones")
+    return wrapped
+
+
 def build_strings(scene, attachments_path=None, report=None):
     """Draw muscle strings (from the review JSON), ligaments, cartilage, and disc springs."""
     if _link is not None:
@@ -1065,6 +1227,15 @@ def build_strings(scene, attachments_path=None, report=None):
     atlas_muscles, atlas_ligaments = atlas_specs_from_json(path, units)
     muscles += atlas_muscles
     ligaments += atlas_ligaments
+    add_pulleys(muscles, units, report=report)
+    geometry_now = bone_geometry(scene)
+    wrap_specs(muscles, geometry_now, units, report=report)
+    from .string_routing import hug_specs
+
+    # Strings that leave the body get via points along the nearest bone (CT-mesh muscles keep
+    # the path through their own mesh).
+    ct_mesh_muscles = {spec["muscle"] for spec in muscles if spec.get("follow_body") is False}
+    hug_specs(muscles, geometry_now, units, skip_muscles=ct_mesh_muscles, report=report)
     discs, _patterns = disc_specs(scene, report=report)
     bones = dict(bone_objects())
     counts = {}
