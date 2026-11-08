@@ -78,8 +78,8 @@ DISC_BAND_MM = 2.0
 COLLISION_SAMPLES = 1200
 TICK = 1.0 / 60.0
 # Learned bundles must match the exported package (bodies, pairs, muscle groups): versioned with it.
-LIMITS_BUNDLE = "ct_joint_limits_fullbody_2"
-PREDICTOR_BUNDLE = "ct_pose_predictor_fullbody_2"
+LIMITS_BUNDLE = "ct_joint_limits_fullbody_3"
+PREDICTOR_BUNDLE = "ct_pose_predictor_fullbody_3"
 DISC_INTERVAL = 1.0 / 20.0
 LIGAMENT_COLOR = (0.1, 0.35, 1.0, 1.0)
 CARTILAGE_COLOR = (0.55, 0.8, 1.0, 1.0)
@@ -2227,7 +2227,7 @@ def register_ct_properties():
     scene.biomechanics_ct_pose_predictor = bpy.props.BoolProperty(
         name="Pose Predictor",
         description="On every activation change, jump to the learned equilibrium pose "
-        "(biomechanics_cache/ct_pose_predictor_fullbody_2) and let the solver correct it",
+        "(biomechanics_cache/ct_pose_predictor_fullbody_3) and let the solver correct it",
         default=False,
     )
     scene.biomechanics_ct_joint_limits = bpy.props.BoolProperty(
