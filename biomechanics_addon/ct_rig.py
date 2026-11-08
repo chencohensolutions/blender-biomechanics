@@ -123,6 +123,96 @@ def scanned_bone_objects():
 # ---------------------------------------------------------------- estimated bones (phase 5a)
 
 
+MERGED_PROPERTY = "biomechanics_merged_extension"  # on a scanned bone: the estimated part joined into it
+MERGED_GROUP = "biomechanics_estimated"  # vertex group of the joined estimated vertices
+SCANNED_GROUP = "biomechanics_scanned"  # vertex group of the bone's own scanned vertices
+
+
+def merge_extensions(scene):
+    """Join every estimated extension into the scanned bone it continues: one bone, one mesh.
+
+    The scanned vertices and faces stay as they are; the extension's geometry is appended,
+    its vertices go in the vertex group biomechanics_estimated, its faces get the estimated
+    material, and the bone records what was joined (MERGED_PROPERTY: source name and the
+    first appended vertex index), so Split Extensions can take it back out.
+    """
+    import bmesh  # pyright: ignore[reportMissingImports]
+
+    merged = []
+    estimated_material = _material("Biomechanics CT Estimated Bone", ESTIMATED_COLOR)
+    for name, extension in sorted(collection_meshes(names.COLLECTION_ESTIMATED).items()):
+        base_name = extension.get(FOLLOWS_PROPERTY)
+        base = bpy.data.objects.get(base_name) if base_name else None
+        if base is None or base.type != "MESH":
+            continue
+        mesh = base.data
+        first_vertex = len(mesh.vertices)
+        if estimated_material.name not in [slot.name for slot in mesh.materials if slot]:
+            if not mesh.materials:
+                mesh.materials.append(_material("Biomechanics CT Scanned Bone", (0.8, 0.8, 0.8, 1.0)))
+            mesh.materials.append(estimated_material)
+        material_index = [slot.name if slot else "" for slot in mesh.materials].index(estimated_material.name)
+        to_base = base.matrix_world.inverted() @ extension.matrix_world
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        bm.verts.ensure_lookup_table()
+        added = []
+        for vertex in extension.data.vertices:
+            added.append(bm.verts.new(to_base @ vertex.co))
+        bm.verts.index_update()
+        for polygon in extension.data.polygons:
+            try:
+                face = bm.faces.new([added[index] for index in polygon.vertices])
+                face.material_index = material_index
+            except ValueError:
+                pass  # duplicate face in the atlas mesh
+        bm.to_mesh(mesh)
+        bm.free()
+        mesh.update()
+        if base.vertex_groups.get(SCANNED_GROUP) is None:
+            # provenance: the vertices the scan produced, before anything was joined
+            base.vertex_groups.new(name=SCANNED_GROUP).add(list(range(first_vertex)), 1.0, "REPLACE")
+        group = base.vertex_groups.get(MERGED_GROUP) or base.vertex_groups.new(name=MERGED_GROUP)
+        group.add(list(range(first_vertex, len(mesh.vertices))), 1.0, "REPLACE")
+        record = dict(json.loads(base.get(MERGED_PROPERTY, "{}")))
+        record[name] = {"first_vertex": first_vertex, "vertices": len(mesh.vertices) - first_vertex,
+                        "atlas_parts": json.loads(extension.get(ATLAS_SOURCE_PROPERTY, "[]")),
+                        "atlas_fit": list(extension.get(FIT_PROPERTY, []))}
+        base[MERGED_PROPERTY] = json.dumps(record)
+        data = extension.data
+        bpy.data.objects.remove(extension, do_unlink=True)
+        if data.users == 0:
+            bpy.data.meshes.remove(data)
+        merged.append((name, base_name))
+    return merged
+
+
+def split_extensions(scene):
+    """Undo merge_extensions: drop the joined estimated vertices so each bone is its scanned mesh again."""
+    import bmesh  # pyright: ignore[reportMissingImports]
+
+    restored = []
+    for obj in list(bone_objects().values()):
+        raw = obj.get(MERGED_PROPERTY)
+        if not raw:
+            continue
+        first = min(entry["first_vertex"] for entry in json.loads(raw).values())
+        bm = bmesh.new()
+        bm.from_mesh(obj.data)
+        bm.verts.ensure_lookup_table()
+        bmesh.ops.delete(bm, geom=[vertex for vertex in bm.verts if vertex.index >= first], context="VERTS")
+        bm.to_mesh(obj.data)
+        bm.free()
+        obj.data.update()
+        for group_name in (MERGED_GROUP, SCANNED_GROUP):
+            group = obj.vertex_groups.get(group_name)
+            if group is not None:
+                obj.vertex_groups.remove(group)
+        del obj[MERGED_PROPERTY]
+        restored.append(obj.name)
+    return restored
+
+
 def import_estimated_bones(scene, directory=None):
     """Create the atlas-estimated bones (tools/ct/estimate_bones.py output) in `bones_estimated`.
 
@@ -144,6 +234,9 @@ def import_estimated_bones(scene, directory=None):
     material = _material("Biomechanics CT Estimated Bone", ESTIMATED_COLOR)
     created = []
     for name, info in summary["bones"].items():
+        base = bpy.data.objects.get(name[: -len("_extension")]) if name.endswith("_extension") else None
+        if base is not None and name in json.loads(base.get(MERGED_PROPERTY, "{}")):
+            continue  # already joined into its scanned bone
         if bpy.data.objects.get(name) is not None and collection.objects.get(name) is None:
             print(f"Biomechanics CT: {name} already exists outside {collection.name}; not replaced")
             continue
@@ -626,6 +719,8 @@ def merge_atlas_strings(scene, review_path=None, atlas_path=None, report=None):
     estimated = set(collection_meshes(names.COLLECTION_ESTIMATED))
 
     def snapped(end):
+        if end["bone"] not in bones and end["bone"].endswith("_extension"):
+            end = dict(end, bone=end["bone"][: -len("_extension")])  # the extension was joined into its bone
         bone = bones.get(end["bone"])
         point = np.array(end["point"], dtype=np.float64)
         flags = []
@@ -1003,14 +1098,6 @@ def _joint_samples(points, distances, units, count=COLLISION_SAMPLES):
 
 
 WELD_SPREAD_MM = 15.0
-LIMB_JOINTS = (
-    ("femur_{side}_extension", "tibia_{side}"),  # knee
-    ("tibia_{side}", "fibula_{side}"),
-    ("tibia_{side}", "foot_{side}"),  # ankle
-    ("humerus_{side}_extension", "ulna_{side}"),  # elbow
-    ("ulna_{side}", "radius_{side}"),
-    ("radius_{side}", "hand_{side}"),  # wrist
-)
 PASSIVE_TONE_COMPLIANCE = 500.0
 # Warm-started ligament forces without contact memory kept the full-body chain creeping
 # (bones 15 mm and ligaments 80 % past rest after 250 solves); without warm start the same
@@ -1018,14 +1105,19 @@ PASSIVE_TONE_COMPLIANCE = 500.0
 CT_WARM_START = 0.0
 
 
+LIMB_JOINT_NAMES = ("knee", "tibiofibular", "ankle", "elbow", "radioulnar", "wrist")
+
+
 def _joined(plan, a, b):
+    """True when a ball joint or weld holds the pair, so its contact pair is dropped.
+
+    Limb joints (ct_topology.LIMB_BALL_JOINTS: knee, elbow, ...) keep their contact pair: it
+    stops the bones overlapping when the joint bends, and it was tested that way.
+    """
     pair = {a, b}
-    if any({joint["a"], joint["b"]} == pair for joint in plan["joints"]):
-        return True
-    for x, y in LIMB_JOINTS:
-        for side in ("left", "right"):
-            if {x.format(side=side), y.format(side=side)} == pair:
-                return False  # limb joints keep their contact pair: it stops the bones overlapping when bent
+    for joint in plan["joints"]:
+        if {joint["a"], joint["b"]} == pair:
+            return not joint["name"].startswith(LIMB_JOINT_NAMES)
     return any(set(weld) == pair for weld in plan.get("welds", []))
 
 
@@ -1076,19 +1168,6 @@ def _joint_constraints(scene, plan, order, index_of, neutral, centers, bones, un
         )
         link(joint["a"], joint["b"], center, f"joint {joint['name']}")
         report.append(f"{joint['name']}: {info['method']}" + (f" r={info['radius'] * units:.1f} mm" if "radius" in info else ""))
-    # Limb hinges held only by ligaments came apart under a single muscle (biceps dislocated the
-    # forearm at the elbow): a ball joint at the contact midpoint keeps them articulated.
-    have = set(index_of)
-    joined = {frozenset((joint["a"], joint["b"])) for joint in plan["joints"]}
-    for a, b in LIMB_JOINTS:
-        for side in ("left", "right"):
-            a_name, b_name = a.format(side=side), b.format(side=side)
-            if a_name not in have or b_name not in have or frozenset((a_name, b_name)) in joined:
-                continue
-            joint = {"name": f"{a_name}-{b_name}", "a": a_name, "b": b_name, "method": "contact_mid"}
-            center, info = ct_topology.joint_center(joint, {a_name: points(a_name), b_name: points(b_name)}, units_per_mm=1.0 / units)
-            link(a_name, b_name, center, f"joint {joint['name']}")
-            report.append(f"{joint['name']}: contact_mid")
     for bone, extension in plan.get("welds", []):
         if bone not in index_of or extension not in index_of:
             continue
@@ -1392,7 +1471,8 @@ class SolverLink:
                 print(f"Biomechanics CT: disc deformation off: {error}")
         log_path = os.path.join(self.directory, "worker.log")
         self.log = open(log_path, "w", encoding="utf-8")
-        command = [solver_python(scene), str(WORKER_SCRIPT), "--package", self.directory, "--shm", self.state.name, "--parent", str(os.getpid())]
+        command = [solver_python(scene), str(WORKER_SCRIPT), "--package", self.directory, "--shm", self.state.name, "--parent", str(os.getpid()),
+                   "--settle-mm", f"{scene.biomechanics_ct_settle_mm:g}", "--max-solves", str(scene.biomechanics_ct_max_solves)]
         if scene.biomechanics_ct_pose_predictor:
             # Off by default: the predictor is trained on this package's bodies and muscle groups.
             command += ["--predictor", _cache_path(scene, os.path.join("ct_pose_predictor", "pose_predictor.npz"))]
@@ -1806,6 +1886,23 @@ class BIOMECHANICS_OT_ct_import_estimated(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class BIOMECHANICS_OT_ct_merge_extensions(bpy.types.Operator):
+    """Join each estimated extension (femur, humerus, C6 completion) into its scanned bone as one mesh"""
+
+    bl_idname = "biomechanics.ct_merge_extensions"
+    bl_label = "Join Extensions to Bones"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return is_ct_scene(context.scene) and not solver_running()
+
+    def execute(self, context):
+        merged = merge_extensions(context.scene)
+        self.report({"INFO"}, f"Joined {len(merged)} extensions; precompute collision fields and rebuild strings next")
+        return {"FINISHED"}
+
+
 class BIOMECHANICS_OT_ct_merge_atlas_strings(bpy.types.Operator):
     """Add the mapped Z-Anatomy muscles and ligaments of the new bones to the attachments file"""
 
@@ -1828,6 +1925,7 @@ class BIOMECHANICS_OT_ct_merge_atlas_strings(bpy.types.Operator):
 
 CLASSES = (
     BIOMECHANICS_OT_ct_import_estimated,
+    BIOMECHANICS_OT_ct_merge_extensions,
     BIOMECHANICS_OT_ct_merge_atlas_strings,
     BIOMECHANICS_OT_ct_store_neutral,
     BIOMECHANICS_OT_ct_reset_neutral,
@@ -1849,6 +1947,8 @@ PROPERTIES = (
     "biomechanics_ct_pose_predictor",
     "biomechanics_ct_base",
     "biomechanics_ct_passive_tone",
+    "biomechanics_ct_settle_mm",
+    "biomechanics_ct_max_solves",
     "biomechanics_ct_test_muscle",
     "biomechanics_ct_test_activation",
 )
@@ -1884,6 +1984,13 @@ def register_ct_properties():
         default=PASSIVE_TONE_COMPLIANCE,
         min=0.0,
         soft_max=1000.0,
+    )
+    scene.biomechanics_ct_settle_mm = bpy.props.FloatProperty(
+        name="Settle (mm)", description="The solver stops once no bone moves more than this per solve", default=0.01, min=0.001, soft_max=0.1,
+        precision=3,
+    )
+    scene.biomechanics_ct_max_solves = bpy.props.IntProperty(
+        name="Max Solves", description="Solves per change before a still-creeping pose is held and reported", default=400, min=10, soft_max=2000,
     )
     scene.biomechanics_ct_base = bpy.props.EnumProperty(
         name="Base",

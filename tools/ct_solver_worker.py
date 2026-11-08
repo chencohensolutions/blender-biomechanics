@@ -58,6 +58,10 @@ def exact_contact_check(solver):
         pair.contacts(rotations, positions)
 
 
+# Exact-overlap measures run once at settle when learned limits replace sampled contact.
+CONTACT_CHECKS = {"field": exact_contact_check}
+
+
 def parent_alive(pid):
     if pid is None:
         return True
@@ -73,6 +77,10 @@ def main():
     parser.add_argument("--package", required=True)
     parser.add_argument("--shm", required=True)
     parser.add_argument("--parent", type=int, default=None)
+    parser.add_argument("--settle-mm", type=float, default=SETTLE_MM, help="largest body movement per solve that counts as settled")
+    parser.add_argument("--max-solves", type=int, default=MAX_SETTLE_SOLVES, help="solves per input change before a creeping pose is reported as settled")
+    parser.add_argument("--contact-check", choices=("field",), default="field",
+                        help="exact overlap measure at settle when learned limits replace contact (a proxy-mesh BVH pass can be added here)")
     parser.add_argument("--predictor", default=None, help="pose predictor .npz: on every activation change the predicted equilibrium is shown at once and warm-starts the solver")
     parser.add_argument("--limits", default=None, help="joint-limit bundle directory: learned limits replace sampled contact")
     args = parser.parse_args()
@@ -172,9 +180,11 @@ def main():
                 continue
             movement = float(np.linalg.norm(after[:, :3] - before[:, :3], axis=1).max()) * mm_per_unit
             settle_count += 1
-            settled = movement <= SETTLE_MM or settle_count >= MAX_SETTLE_SOLVES
+            settled = movement <= args.settle_mm or settle_count >= args.max_solves
+            if settle_count >= args.max_solves and movement > args.settle_mm:
+                print(f"worker: still moving {movement:.3f} mm per solve after {settle_count} solves; holding", flush=True)
             if settled and limits_on:
-                exact_contact_check(solver)  # the networks are approximate; report real overlap
+                CONTACT_CHECKS[args.contact_check](solver)  # the networks are approximate; report real overlap
             stats = np.zeros(ipc.STAT_SLOTS)
             stats[ipc.S_SOLVE_MS] = elapsed
             stats[ipc.S_MOVEMENT_MM] = movement

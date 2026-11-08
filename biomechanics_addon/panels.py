@@ -479,6 +479,7 @@ class BIOMECHANICS_PT_ct_rig_panel(bpy.types.Panel):
         estimated = ct_rig.collection_meshes("bones_estimated")
         box.label(text=f"{len(ct_rig.scanned_bone_objects())} scanned bones, {len(estimated)} estimated", icon="DOT")
         box.operator(ct_rig.BIOMECHANICS_OT_ct_import_estimated.bl_idname, icon="IMPORT")
+        box.operator(ct_rig.BIOMECHANICS_OT_ct_merge_extensions.bl_idname, icon="AUTOMERGE_ON")
         missing_bones = ct_rig.rig_plan(scene)["missing"]
         if missing_bones:
             _wrapped_labels(box, "Missing: " + ", ".join(missing_bones), "INFO", context)
@@ -543,6 +544,10 @@ class BIOMECHANICS_PT_ct_rig_panel(bpy.types.Panel):
         limits = box.row()
         limits.enabled = not running
         limits.prop(scene, "biomechanics_ct_joint_limits")
+        settle = box.row(align=True)
+        settle.enabled = not running
+        settle.prop(scene, "biomechanics_ct_settle_mm")
+        settle.prop(scene, "biomechanics_ct_max_solves")
         predictor = box.row()
         predictor.enabled = not running
         predictor.prop(scene, "biomechanics_ct_pose_predictor")

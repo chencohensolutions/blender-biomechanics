@@ -519,7 +519,11 @@ joints, welds) is `ct_topology.py` (phase 3-4 work); this part builds the scene 
    (14-17 %) are only partly scanned, C6 is a 4 % fragment.
 2. `tools/ct/estimate_bones.py` -> `biomechanics_cache/estimated_bones/`: legs (patella, tibia,
    fibula, foot of 27 parts) and femur extensions ride on the femur fit, arms (radius, ulna,
-   hand of 27 parts) and humerus extensions on the humerus fit, C1-C5, skull (41 parts incl.
+   hand of 27 parts) and humerus extensions on the humerus fit turned about the humeral head
+   to follow the scanned fragment (the scan has the arms raised and cuts both humeri at the
+   top of the field of view; the right fragment, more elongated, points up, 22 deg lateral
+   and 22 deg anterior; the left is its mirror; elbows straight, a guess), `--arms fit` keeps
+   the plain fit, C1-C5, skull (41 parts incl.
    upper teeth), mandible (with lower teeth), hyoid and a C6 completion on the C7 fit. Chain
    transform = anchor bone's per-bone rotation, global scale, anchored at the femoral or
    humeral head or the C7 centroid. An extension is the atlas bone below the lowest scanned
@@ -546,8 +550,40 @@ joints, welds) is `ct_topology.py` (phase 3-4 work); this part builds the scene 
    pelvis). Ball joints are zero-length links at `joint_center` (sphere fits: hips 23 mm,
    shoulders 25-27 mm; ligament centres for SI and pubic; contact midpoints otherwise);
    each extension is welded to its scanned bone by three zero-length links; contact pairs
-   held by a joint or weld are dropped. Full body: 82 bodies, 855 constraints, 433 muscle
-   strings in 141 groups, 93 contact pairs.
+   held by a joint or weld are dropped, except at the limb joints (knee, tibiofibular, ankle,
+   elbow, radioulnar, wrist: `ct_topology.LIMB_BALL_JOINTS`, contact-midpoint ball joints),
+   where contact stops the bones overlapping when bent.
+6. Stability with nothing fixed: the first export ran away under every muscle (scapulae and
+   limbs drifted 200 mm, the forearm dislocated, the estimated neck had no discs). Fixes:
+   the limb joints above; landmark disc springs C2-C3 ... C6-C7; **Passive Tone** (scene
+   property, default compliance 500): a very soft hold toward the start pose on every free
+   body except the anchor, in the package's `holds`; and `warm_start` 0 in the package
+   (`chain_package.build_solver` reads `meta["warm_start"]`; FastSolver honours it): with
+   warm start 1.0 the full body crept (15 mm, ligaments 80 % past rest after 250 solves),
+   with 0 deltoid, biceps, quadriceps settle in 23-300 solves (biceps moves the hand 37 mm).
+   Full body: 82 bodies, 967 constraints, 433 muscle strings in 141 groups, 92 contact pairs.
+8. Seams (hen, 2026-11-08: "the extended bones still look broken"): the femurs and humeri are
+   now fitted to the scanned part by robust least squares (`surface_fit`: rotation,
+   translation, and scale within 0.8-1.35 about the joint head; scanned points to the atlas
+   surface plus atlas points inside the scanned box to the scanned surface; 20 starts for
+   femurs, 39 for humeri): femurs 2.1 mm mean, scale 1.10-1.11 (the atlas was 11 % small);
+   humeri 1.7-1.8 mm, 0.6-0.9 mm in view, scale 1.12-1.15. Each is cut cleanly at the face of
+   the scanned box its fragment crosses (`boundary_plane`: femurs z = -371 mm, left humerus
+   the top, right humerus the side x = -184 mm, since the raised right arm leaves the scan
+   laterally), and `blend_seam` bends the shaft within 45 mm of the cut so its ring lies on the
+   scanned ring. **Join Extensions to Bones** then merges each extension into its scanned bone:
+   one object, the scanned vertices untouched in vertex group `biomechanics_scanned`, the
+   added ones in `biomechanics_estimated` with the amber material, and
+   `biomechanics_merged_extension` recording the source (`split_extensions` undoes it).
+   Rig after the merge: 77 bodies, 952 constraints, 432 muscle strings in 141 groups, 88
+   contact pairs; frozen for training as `biomechanics_cache/ct_chain_package_fullbody_1`.
+   Sweep (every group at full activation, 250 solves): nothing beyond 52 mm, no divergence;
+   33 groups (limb muscles, rectus abdominis) still creep 15-43 mm at 250 solves; 5 groups
+   stretch short spinal ligaments past 50 % (C2-C3, L4-L5, C6-C7; 3-6 mm rest lengths).
+7. Worker settings: **Settle (mm)** (default 0.01) and **Max Solves** (400, then a still
+   creeping pose is held and logged), passed as `--settle-mm` / `--max-solves`;
+   `--contact-check` names the exact overlap pass used at settle with learned limits
+   (`field` now; a proxy-mesh BVH pass can be registered in `CONTACT_CHECKS`).
 
 ### Atlas Completion (scene data, not add-on code)
 
