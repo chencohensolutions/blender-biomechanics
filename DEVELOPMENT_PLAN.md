@@ -475,6 +475,10 @@ and plan". Modules: `ct_names.py` (atlas name <-> CT name map, body lists), `ct_
   contact is measured (not projected) at each settle for the panel. Left rectus abdominis:
   settles in 401 solves at about 27 ms each with 0.35 mm exact overlap. The bundle must be
   retrained when the package's bodies or pairs change.
+  **Pose Predictor** (off by default) passes `--predictor <cache>/ct_pose_predictor/pose_predictor.npz`:
+  on every activation change the worker writes the predicted equilibrium into the bodies
+  and publishes it at once, then solves from there. Right rectus abdominis: 138 solves
+  (2.0 s) to settle instead of 274 (4.3 s). Valid only for the package it was trained on.
 - **Muscles in the package**: one activation group per muscle mesh (30 groups reach a
   free body); **Muscle Strength** (default 1 mm per round) is the pull of a whole muscle,
   shared by its string segments. Active insufficiency (`MuscleElement.INSUFFICIENCY_START`

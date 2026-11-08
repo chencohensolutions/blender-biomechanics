@@ -73,6 +73,7 @@ def main():
     parser.add_argument("--package", required=True)
     parser.add_argument("--shm", required=True)
     parser.add_argument("--parent", type=int, default=None)
+    parser.add_argument("--predictor", default=None, help="pose predictor .npz: on every activation change the predicted equilibrium is shown at once and warm-starts the solver")
     parser.add_argument("--limits", default=None, help="joint-limit bundle directory: learned limits replace sampled contact")
     args = parser.parse_args()
 
@@ -98,6 +99,13 @@ def main():
         print("worker: compiled solver (numba)", flush=True)
     except (ImportError, FileNotFoundError) as error:
         print(f"worker: NumPy solver ({error})", flush=True)
+    predictor = None
+    if args.predictor:
+        try:
+            predictor = load_addon_module("pose_predictor").PosePredictor.load(args.predictor)
+            print("worker: pose predictor warm start on", flush=True)
+        except Exception as error:  # a stale or missing predictor must not stop the rig
+            print(f"worker: pose predictor not used ({error})", flush=True)
     mm_per_unit = 1.0 / float(meta.get("units_per_mm", 0.001))
     state = ipc.SharedState(name=args.shm)
     if state.body_count != len(solver.bodies) or state.group_count != len(solver.activations):
@@ -133,6 +141,15 @@ def main():
                     restore(solver, start)
                     state.write_poses(start)
                     state.header[ipc.H_COMMAND] = ipc.RUN
+                elif predictor is not None:
+                    # Jump to the predicted equilibrium (shown on Blender's next frame); the
+                    # solver then corrects it in a few solves instead of a hundred from rest.
+                    try:
+                        predictor.apply(solver, solver.activations)
+                        state.write_poses(poses_of(solver))
+                    except Exception as error:
+                        print(f"worker: prediction failed ({error}); solving from the current pose", flush=True)
+                        predictor = None
                 settle_count = 0
                 settled = False
             if command == ipc.PAUSE or settled:

@@ -524,6 +524,9 @@ class BIOMECHANICS_PT_ct_rig_panel(bpy.types.Panel):
         limits = box.row()
         limits.enabled = not running
         limits.prop(scene, "biomechanics_ct_joint_limits")
+        predictor = box.row()
+        predictor.enabled = not running
+        predictor.prop(scene, "biomechanics_ct_pose_predictor")
         test = box.column(align=True)
         test.enabled = running
         test.prop_search(scene, "biomechanics_ct_test_muscle", bpy.data.collections.get("muscles") or scene.collection, "objects", text="Muscle")

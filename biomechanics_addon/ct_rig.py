@@ -1062,6 +1062,9 @@ class SolverLink:
         log_path = os.path.join(self.directory, "worker.log")
         self.log = open(log_path, "w", encoding="utf-8")
         command = [solver_python(scene), str(WORKER_SCRIPT), "--package", self.directory, "--shm", self.state.name, "--parent", str(os.getpid())]
+        if scene.biomechanics_ct_pose_predictor:
+            # Off by default: the predictor is trained on this package's bodies and muscle groups.
+            command += ["--predictor", _cache_path(scene, os.path.join("ct_pose_predictor", "pose_predictor.npz"))]
         if scene.biomechanics_ct_joint_limits:
             # Off by default: the networks must be trained on this package's bodies and pairs.
             command += ["--limits", _cache_path(scene, "ct_joint_limits")]
@@ -1409,6 +1412,7 @@ PROPERTIES = (
     "biomechanics_ct_show_pairs",
     "biomechanics_ct_muscle_strength_mm",
     "biomechanics_ct_joint_limits",
+    "biomechanics_ct_pose_predictor",
     "biomechanics_ct_test_muscle",
     "biomechanics_ct_test_activation",
 )
@@ -1437,6 +1441,12 @@ def register_ct_properties():
         name="Disc Bulge", description="Scale of the outward bulge where a disc is squeezed", default=1.0, min=0.0, soft_max=3.0
     )
     scene.biomechanics_ct_show_pairs = bpy.props.BoolProperty(name="Show Contact Pairs", default=False)
+    scene.biomechanics_ct_pose_predictor = bpy.props.BoolProperty(
+        name="Pose Predictor",
+        description="On every activation change, jump to the learned equilibrium pose "
+        "(biomechanics_cache/ct_pose_predictor) and let the solver correct it",
+        default=False,
+    )
     scene.biomechanics_ct_joint_limits = bpy.props.BoolProperty(
         name="Learned Joint Limits",
         description="Learned per-joint limits (biomechanics_cache/ct_joint_limits) replace sampled bone contact in the solver; "
