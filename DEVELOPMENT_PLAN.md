@@ -470,6 +470,11 @@ and plan". Modules: `ct_names.py` (atlas name <-> CT name map, body lists), `ct_
   followers, and disc shape keys. The worker settles at 0.01 mm per solve, restores the
   start pose when a body runs more than 150 mm away, and exits when Blender dies.
   The Muscle field + Activation slider are a test hook until click-to-contract (phase 3).
+  **Learned Joint Limits** (off by default) passes `--limits <cache>/ct_joint_limits`: the
+  per-pair networks replace sampled contact inside FastSolver, and the exact sampled
+  contact is measured (not projected) at each settle for the panel. Left rectus abdominis:
+  settles in 401 solves at about 27 ms each with 0.35 mm exact overlap. The bundle must be
+  retrained when the package's bodies or pairs change.
 - **Muscles in the package**: one activation group per muscle mesh (30 groups reach a
   free body); **Muscle Strength** (default 1 mm per round) is the pull of a whole muscle,
   shared by its string segments. Active insufficiency (`MuscleElement.INSUFFICIENCY_START`
