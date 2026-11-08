@@ -26,6 +26,7 @@ Phase 2, strings from meshes
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -78,8 +79,8 @@ DISC_BAND_MM = 2.0
 COLLISION_SAMPLES = 1200
 TICK = 1.0 / 60.0
 # Learned bundles must match the exported package (bodies, pairs, muscle groups): versioned with it.
-LIMITS_BUNDLE = "ct_joint_limits_fullbody_3"
-PREDICTOR_BUNDLE = "ct_pose_predictor_fullbody_3"
+LIMITS_BUNDLE = "ct_joint_limits_fullbody_4"
+PREDICTOR_BUNDLE = "ct_pose_predictor_fullbody_4"
 DISC_INTERVAL = 1.0 / 20.0
 LIGAMENT_COLOR = (0.1, 0.35, 1.0, 1.0)
 CARTILAGE_COLOR = (0.55, 0.8, 1.0, 1.0)
@@ -1321,6 +1322,7 @@ def _joint_samples(points, distances, units, count=COLLISION_SAMPLES):
 
 WELD_SPREAD_MM = 15.0
 PASSIVE_TONE_COMPLIANCE = 500.0
+TRUNK = re.compile(r"^(vertebrae_|rib_|sternum$|sacrum$|hip_)")
 # Warm-started ligament forces without contact memory kept the full-body chain creeping
 # (bones 15 mm and ligaments 80 % past rest after 250 solves); without warm start the same
 # pulls settle in tens of solves. Gravity is off, so there is no steady load to carry over.
@@ -1422,7 +1424,9 @@ def _holds(scene, plan, index_of, fixed):
     tone = getattr(scene, "biomechanics_ct_passive_tone", PASSIVE_TONE_COMPLIANCE)
     if tone > 0.0:
         for name, index in index_of.items():
-            if name != anchor and name not in fixed:
+            # The trunk (spine, ribs, sternum, pelvis) is held by its ligaments, discs, and joints;
+            # a hold there locked the spine (0.1 deg per vertebra under full erector spinae).
+            if name != anchor and name not in fixed and not TRUNK.match(name):
                 holds.append({"body": index, "position_compliance": tone, "rotation_compliance": tone})
     return holds
 
@@ -2201,8 +2205,8 @@ def register_ct_properties():
     scene.biomechanics_ct_show_pairs = bpy.props.BoolProperty(name="Show Contact Pairs", default=False)
     scene.biomechanics_ct_passive_tone = bpy.props.FloatProperty(
         name="Passive Tone",
-        description="Compliance of a very soft hold of every free bone toward its start pose (larger is softer; 0 is off). "
-        "Keeps bones that only muscles hold (scapulae, limbs) from drifting",
+        description="Compliance of a very soft hold of every free limb and girdle bone toward its start pose (larger is softer; "
+        "0 is off). Keeps bones that only muscles hold (scapulae, limbs) from drifting; the trunk has none",
         default=PASSIVE_TONE_COMPLIANCE,
         min=0.0,
         soft_max=1000.0,
@@ -2227,7 +2231,7 @@ def register_ct_properties():
     scene.biomechanics_ct_pose_predictor = bpy.props.BoolProperty(
         name="Pose Predictor",
         description="On every activation change, jump to the learned equilibrium pose "
-        "(biomechanics_cache/ct_pose_predictor_fullbody_3) and let the solver correct it",
+        "(biomechanics_cache/ct_pose_predictor_fullbody_4) and let the solver correct it",
         default=False,
     )
     scene.biomechanics_ct_joint_limits = bpy.props.BoolProperty(
@@ -2239,7 +2243,7 @@ def register_ct_properties():
     scene.biomechanics_ct_muscle_strength_mm = bpy.props.FloatProperty(
         name="Muscle Strength",
         description="Pull of one whole muscle at full activation, in mm per solver round, shared by its strings",
-        default=1.0,
+        default=3.0,
         min=0.0,
         soft_max=5.0,
     )
