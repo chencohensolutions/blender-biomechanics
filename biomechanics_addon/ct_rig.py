@@ -1062,6 +1062,9 @@ class SolverLink:
         log_path = os.path.join(self.directory, "worker.log")
         self.log = open(log_path, "w", encoding="utf-8")
         command = [solver_python(scene), str(WORKER_SCRIPT), "--package", self.directory, "--shm", self.state.name, "--parent", str(os.getpid())]
+        if scene.biomechanics_ct_joint_limits:
+            # Off by default: the networks must be trained on this package's bodies and pairs.
+            command += ["--limits", _cache_path(scene, "ct_joint_limits")]
         self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, cwd=str(REPOSITORY))
         self.log_path = log_path
 
@@ -1405,6 +1408,7 @@ PROPERTIES = (
     "biomechanics_ct_disc_bulge",
     "biomechanics_ct_show_pairs",
     "biomechanics_ct_muscle_strength_mm",
+    "biomechanics_ct_joint_limits",
     "biomechanics_ct_test_muscle",
     "biomechanics_ct_test_activation",
 )
@@ -1433,6 +1437,12 @@ def register_ct_properties():
         name="Disc Bulge", description="Scale of the outward bulge where a disc is squeezed", default=1.0, min=0.0, soft_max=3.0
     )
     scene.biomechanics_ct_show_pairs = bpy.props.BoolProperty(name="Show Contact Pairs", default=False)
+    scene.biomechanics_ct_joint_limits = bpy.props.BoolProperty(
+        name="Learned Joint Limits",
+        description="Learned per-joint limits (biomechanics_cache/ct_joint_limits) replace sampled bone contact in the solver; "
+        "the exact contact is still measured after each settle",
+        default=False,
+    )
     scene.biomechanics_ct_muscle_strength_mm = bpy.props.FloatProperty(
         name="Muscle Strength",
         description="Pull of one whole muscle at full activation, in mm per solver round, shared by its strings",

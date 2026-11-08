@@ -48,6 +48,16 @@ def restore(solver, start):
     solver.reset_warm_start()
 
 
+def exact_contact_check(solver):
+    """Run the sampled contact test once (no projection) so max_penetration reports real overlap."""
+    solver_module = load_addon_module("chain_solver")
+    positions, quaternions = solver._state()
+    rotations = solver_module.quats_to_matrices(quaternions)
+    for pair in solver.collision_pairs:
+        pair.screen(rotations, positions, 0.0)
+        pair.contacts(rotations, positions)
+
+
 def parent_alive(pid):
     if pid is None:
         return True
@@ -63,13 +73,27 @@ def main():
     parser.add_argument("--package", required=True)
     parser.add_argument("--shm", required=True)
     parser.add_argument("--parent", type=int, default=None)
+    parser.add_argument("--limits", default=None, help="joint-limit bundle directory: learned limits replace sampled contact")
     args = parser.parse_args()
 
     meta, arrays = chain_package.load_package(args.package)
     solver = chain_package.build_solver(meta, arrays)
     step = solver.solve
+    limits_on = False
     try:
-        fast = load_addon_module("chain_solver_fast").FastSolver(solver)
+        fast_module = load_addon_module("chain_solver_fast")
+        limits = []
+        if args.limits:
+            try:
+                joint_limits = load_addon_module("joint_limits")
+                _manifest, networks = joint_limits.load_bundle(args.limits)
+                limits = joint_limits.limits_for_solver(solver, networks)
+                limits_on = bool(limits)
+                print(f"worker: {len(limits)} learned joint limits replace sampled contact", flush=True)
+            except Exception as error:  # a stale or missing bundle must not stop the rig
+                print(f"worker: joint limits not used ({error})", flush=True)
+                limits = []
+        fast = fast_module.FastSolver(solver, limits=limits, replace_contacts=limits_on) if limits_on else fast_module.FastSolver(solver)
         step = fast.solve
         print("worker: compiled solver (numba)", flush=True)
     except (ImportError, FileNotFoundError) as error:
@@ -132,6 +156,8 @@ def main():
             movement = float(np.linalg.norm(after[:, :3] - before[:, :3], axis=1).max()) * mm_per_unit
             settle_count += 1
             settled = movement <= SETTLE_MM or settle_count >= MAX_SETTLE_SOLVES
+            if settled and limits_on:
+                exact_contact_check(solver)  # the networks are approximate; report real overlap
             stats = np.zeros(ipc.STAT_SLOTS)
             stats[ipc.S_SOLVE_MS] = elapsed
             stats[ipc.S_MOVEMENT_MM] = movement
