@@ -475,6 +475,21 @@ class BIOMECHANICS_PT_ct_rig_panel(bpy.types.Panel):
         row.operator(ct_rig.BIOMECHANICS_OT_ct_reset_neutral.bl_idname, icon="LOOP_BACK")
 
         box = layout.box()
+        box.label(text="Skeleton", icon="BONE_DATA")
+        estimated = ct_rig.collection_meshes("bones_estimated")
+        box.label(text=f"{len(ct_rig.scanned_bone_objects())} scanned bones, {len(estimated)} estimated", icon="DOT")
+        box.operator(ct_rig.BIOMECHANICS_OT_ct_import_estimated.bl_idname, icon="IMPORT")
+        missing_bones = ct_rig.rig_plan(scene)["missing"]
+        if missing_bones:
+            _wrapped_labels(box, "Missing: " + ", ".join(missing_bones), "INFO", context)
+        base = box.row()
+        base.enabled = not running
+        base.prop(scene, "biomechanics_ct_base")
+        tone = box.row()
+        tone.enabled = not running
+        tone.prop(scene, "biomechanics_ct_passive_tone")
+
+        box = layout.box()
         box.label(text="Collision", icon="MESH_GRID")
         missing = ct_rig.missing_fields(scene)
         pairs = ct_rig.contact_pairs(scene)
@@ -493,6 +508,7 @@ class BIOMECHANICS_PT_ct_rig_panel(bpy.types.Panel):
         box.label(text="Strings", icon="CURVE_PATH")
         box.prop(scene, "biomechanics_ct_attachments_path", text="")
         box.operator(ct_rig.BIOMECHANICS_OT_ct_derive_attachments.bl_idname, icon="FILE_REFRESH")
+        box.operator(ct_rig.BIOMECHANICS_OT_ct_merge_atlas_strings.bl_idname, icon="ADD")
         box.operator(ct_rig.BIOMECHANICS_OT_ct_build_strings.bl_idname, icon="CURVE_BEZCURVE")
         counts = ct_rig.string_counts()
         box.label(

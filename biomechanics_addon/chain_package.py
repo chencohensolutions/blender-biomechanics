@@ -146,6 +146,7 @@ def build_solver(meta, arrays, field_cache=None, iterations=None, substeps=None,
         muscles=muscles,
         group_count=len(meta["muscle_groups"]),
         length_scale=length_scale,
+        warm_start=float(meta.get("warm_start", 1.0)),
     )
     return solver
 

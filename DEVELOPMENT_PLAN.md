@@ -507,6 +507,48 @@ and plan". Modules: `ct_names.py` (atlas name <-> CT name map, body lists), `ct_
 - `chain_solver._project_group` fix: members of one pair group can have a/b swapped; each
   member now uses its own ends' rotations (the first member's were used for all).
 
+#### CT rig phase 5a-5b: estimated bones and atlas strings
+
+hen asked (2026-11-08) for every bone to move and for the legs, arms, and head to be
+completed from the atlas without replacing scanned data. Topology (bodies, base, ball
+joints, welds) is `ct_topology.py` (phase 3-4 work); this part builds the scene and strings.
+
+1. `tools/ct/register_atlas.py` on `runs/ct2021/nni_fused/meshes` with the Z-Anatomy atlas
+   (`<spine>/segmentation/atlas`) -> `biomechanics_cache/atlas_fit_zanatomy/atlas_fit.json`:
+   vertebrae 1-2 mm and ribs 1-3 mm mean residual; femurs (22 % coverage, rigid) and humeri
+   (14-17 %) are only partly scanned, C6 is a 4 % fragment.
+2. `tools/ct/estimate_bones.py` -> `biomechanics_cache/estimated_bones/`: legs (patella, tibia,
+   fibula, foot of 27 parts) and femur extensions ride on the femur fit, arms (radius, ulna,
+   hand of 27 parts) and humerus extensions on the humerus fit, C1-C5, skull (41 parts incl.
+   upper teeth), mandible (with lower teeth), hyoid and a C6 completion on the C7 fit. Chain
+   transform = anchor bone's per-bone rotation, global scale, anchored at the femoral or
+   humeral head or the C7 centroid. An extension is the atlas bone below the lowest scanned
+   vertex + 4 mm (femur, humerus) or the whole atlas C6.
+3. **Import Estimated Bones** creates them in `bones_estimated` (pale amber), with
+   `ct_structure = "estimated"`, `biomechanics_atlas_source` (parts), `biomechanics_atlas_fit`
+   (16 floats, atlas -> CT), `biomechanics_atlas_anchor`, and for extensions
+   `biomechanics_extends`. `ct_rig.bone_objects()` returns scanned + estimated bones, so
+   neutral pose, proxies, fields (27 more, about 2 minutes), and the contact graph cover them:
+   106 pairs (extension/anchor pairs excluded).
+4. `tools/ct/export_atlas_attachments.py` (headless Blender) exports the 705 muscle attachment
+   regions and 380 ligament meshes of `SkeletalSystem100.fbx` / `Joints100.fbx`;
+   `tools/ct/map_atlas_strings.py` assigns each region and ligament end to the nearest atlas
+   bone, carries it with that bone's transform, keeps muscles with an end on an estimated
+   bone or on the pelvis, femurs, or shoulder girdle (minus those derived from CT meshes),
+   joins parts and heads with their muscle (deltoid parts, biceps/triceps heads; quadriceps
+   and triceps surae aliases), and keeps ligaments of two different bones not already built
+   by `ligament_atlas.py`: 157 muscle strings in 105 muscles, 128 ligaments (patellar ligament
+   included). **Add Atlas Strings** snaps them to the bone surfaces and writes them into the
+   review file under `atlas_strings` with flags (estimated bone, more than 6 mm from the bone).
+   Build Strings draws them (muscles pink, ligaments blue). Spinal ligaments now run from C1.
+5. Export: bodies, base, followers, joints, and welds come from `ct_topology.plan`; scene
+   property **Base** (none = every bone moves with a soft hold on the sacrum, default; feet;
+   pelvis). Ball joints are zero-length links at `joint_center` (sphere fits: hips 23 mm,
+   shoulders 25-27 mm; ligament centres for SI and pubic; contact midpoints otherwise);
+   each extension is welded to its scanned bone by three zero-length links; contact pairs
+   held by a joint or weld are dropped. Full body: 82 bodies, 855 constraints, 433 muscle
+   strings in 141 groups, 93 contact pairs.
+
 ### Atlas Completion (scene data, not add-on code)
 
 The scan contains T01-L5, ribs, sternum, sacrum, hip bones, and proximal femurs.

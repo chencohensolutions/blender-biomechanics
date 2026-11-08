@@ -41,6 +41,7 @@ FOLLOWERS = {
 }
 
 COLLECTION_BONES = "bones"
+COLLECTION_ESTIMATED = "bones_estimated"  # atlas bones outside the scan (ct_structure = "estimated")
 COLLECTION_DISCS = "discs"
 COLLECTION_MUSCLES = "muscles"
 COLLECTION_CARTILAGE = "cartilage"
@@ -48,14 +49,22 @@ COLLECTION_CARTILAGE = "cartilage"
 _ATLAS_VERTEBRA = re.compile(r"^([CTL])0*(\d+)$")
 _ATLAS_RIB = re.compile(r"^T0*(\d+) rib ([LR])$")
 _ATLAS_CARTILAGE = re.compile(r"^T0*(\d+) cartilage ([LR])$")
-_ATLAS_SIDED = re.compile(r"^(ilium|femur|clavicle|scapula|humerus) ([LR])$")
+_ATLAS_SIDED = re.compile(r"^(ilium|femur|clavicle|scapula|humerus|radius|ulna|hand|patella|tibia|fibula|foot) ([LR])$")
 _CT_VERTEBRA = re.compile(r"^vertebrae_([CTL])(\d+)$")
 _CT_RIB = re.compile(r"^rib_(left|right)_(\d+)$")
 _CT_CARTILAGE = re.compile(r"^costal_cartilage_(left|right)_(\d+)$")
-_CT_SIDED = re.compile(r"^(hip|femur|clavicula|scapula|humerus)_(left|right)$")
+_CT_SIDED = re.compile(r"^(hip|femur|clavicula|scapula|humerus|radius|ulna|hand|patella|tibia|fibula|foot)_(left|right)$")
 _CT_DISC = re.compile(r"^disc_([CTL]\d+)_([CTLS]\d+)$")
 
-_SIDED_TO_CT = {"ilium": "hip", "femur": "femur", "clavicle": "clavicula", "scapula": "scapula", "humerus": "humerus"}
+_SIDED_TO_CT = {
+    "ilium": "hip",
+    "femur": "femur",
+    "clavicle": "clavicula",
+    "scapula": "scapula",
+    "humerus": "humerus",
+    **{stem: stem for stem in ("radius", "ulna", "hand", "patella", "tibia", "fibula", "foot")},
+}
+UNSIDED = ("skull", "mandible", "hyoid")
 _SIDED_TO_ATLAS = {value: key for key, value in _SIDED_TO_CT.items()}
 
 
@@ -68,8 +77,8 @@ def to_ct(name):
     """Atlas bone name -> CT object name, or None when the CT scene has no such bone."""
     if name in ("strenum", "sternum"):
         return STERNUM
-    if name == "sacrum":
-        return "sacrum"
+    if name == "sacrum" or name in UNSIDED:
+        return name
     match = _ATLAS_VERTEBRA.match(name)
     if match:
         return f"vertebrae_{match.group(1)}{int(match.group(2))}"
@@ -89,8 +98,8 @@ def to_atlas(name):
     """CT object name -> atlas bone name, or None when the atlas has no name for it."""
     if name == STERNUM:
         return "strenum"  # the atlas keeps the old scene's spelling
-    if name == "sacrum":
-        return "sacrum"
+    if name == "sacrum" or name in UNSIDED:
+        return name
     match = _CT_VERTEBRA.match(name)
     if match:
         return atlas_level(f"{match.group(1)}{match.group(2)}")

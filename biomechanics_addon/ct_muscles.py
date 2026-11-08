@@ -23,7 +23,7 @@ MUSCLES = {
     "quadratus_lumborum": {"pattern": "converge", "insertion": ["hip_{side}"], "group": "deep_back"},
     "iliopsoas": {
         "pattern": "converge",
-        "insertion": ["femur_{side}"],
+        "insertion": ["femur_{side}", "femur_{side}_extension"],
         "fallback": ("femur {side}", "lesser_trochanter"),
         "group": "hip_flexor",
     },
@@ -32,24 +32,24 @@ MUSCLES = {
     "internal_oblique": {"pattern": "converge", "insertion": ["hip_{side}"], "group": "abdominal"},
     "gluteus_maximus": {
         "pattern": "converge",
-        "insertion": ["femur_{side}"],
+        "insertion": ["femur_{side}", "femur_{side}_extension"],
         "fallback": ("femur {side}", "gluteal_tuberosity"),
         "group": "gluteal",
     },
     "gluteus_medius": {
         "pattern": "converge",
-        "insertion": ["femur_{side}"],
+        "insertion": ["femur_{side}", "femur_{side}_extension"],
         "fallback": ("femur {side}", "greater_trochanter"),
         "group": "gluteal",
     },
     "gluteus_minimus": {
         "pattern": "converge",
-        "insertion": ["femur_{side}"],
+        "insertion": ["femur_{side}", "femur_{side}_extension"],
         "fallback": ("femur {side}", "trochanter_anterior"),
         "group": "gluteal",
     },
-    "latissimus_dorsi": {"pattern": "converge", "insertion": ["humerus_{side}"], "group": "shoulder"},
-    "pectoralis_major": {"pattern": "converge", "insertion": ["humerus_{side}"], "group": "shoulder"},
+    "latissimus_dorsi": {"pattern": "converge", "insertion": ["humerus_{side}", "humerus_{side}_extension"], "group": "shoulder"},
+    "pectoralis_major": {"pattern": "converge", "insertion": ["humerus_{side}", "humerus_{side}_extension"], "group": "shoulder"},
     "trapezius": {"pattern": "converge", "insertion": ["clavicula_{side}", "scapula_{side}"], "group": "shoulder"},
     "serratus_anterior": {"pattern": "converge", "insertion": ["scapula_{side}"], "group": "shoulder"},
     "levator_scapulae": {"pattern": "converge", "insertion": ["scapula_{side}"], "group": "shoulder"},
@@ -68,6 +68,7 @@ GROUP_COLORS = {
     "gluteal": (0.25, 0.5, 0.95, 1.0),
     "shoulder": (0.8, 0.4, 0.8, 1.0),
     "neck": (0.6, 0.9, 0.6, 1.0),
+    "atlas_limb": (0.85, 0.45, 0.65, 1.0),  # Z-Anatomy muscles on the limbs, head, and girdles
 }
 
 

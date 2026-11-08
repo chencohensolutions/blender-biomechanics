@@ -44,7 +44,7 @@ from .chain_package import save_package
 from .chain_solver import quat_to_matrix
 from .distance_field import DistanceField
 from .ct_muscles import GROUP_COLORS, config_for
-from .ligament_atlas import MECHANICS, costal_cartilage_strings, costal_ligament_strings, pelvic_ligament_strings, spinal_ligament_strings
+from .ligament_atlas import MECHANICS, disc_strings, costal_cartilage_strings, costal_ligament_strings, pelvic_ligament_strings, spinal_ligament_strings
 from .muscle_atlas import SPINE as ATLAS_SPINE
 from .solver_ipc import H_ERROR, H_READY, H_SETTLED, H_SOLVES, QUIT, RESET, S_MOVEMENT_MM, S_PENETRATION_MM, S_SOLVE_MS, S_STRAIN_PERCENT, SharedState
 
@@ -57,7 +57,12 @@ COLLECTION_MUSCLE_STRINGS = "ct muscle strings"
 COLLECTION_LIGAMENTS = "ct ligaments"
 COLLECTION_DISC_SPRINGS = "ct disc springs"
 STRING_COLLECTIONS = (COLLECTION_MUSCLE_STRINGS, COLLECTION_LIGAMENTS, COLLECTION_DISC_SPRINGS)
-NEUTRAL_COLLECTIONS = (names.COLLECTION_BONES, names.COLLECTION_DISCS, names.COLLECTION_CARTILAGE)
+NEUTRAL_COLLECTIONS = (names.COLLECTION_BONES, names.COLLECTION_ESTIMATED, names.COLLECTION_DISCS, names.COLLECTION_CARTILAGE)
+ESTIMATED_COLOR = (0.95, 0.78, 0.45, 1.0)
+ESTIMATED_DIRECTORY = "estimated_bones"
+FIT_PROPERTY = "biomechanics_atlas_fit"  # 16 floats, atlas -> CT world (row-major)
+ATLAS_SOURCE_PROPERTY = "biomechanics_atlas_source"
+FOLLOWS_PROPERTY = "biomechanics_extends"  # an extension's scanned bone
 
 PROXY_FACES = 20000
 FIELD_VOXEL_MM = 1.0
@@ -105,7 +110,74 @@ def collection_meshes(collection_name):
 
 
 def bone_objects():
+    """CT bones plus the estimated atlas bones (both are rig bones; provenance is on the object)."""
+    bones = collection_meshes(names.COLLECTION_BONES)
+    bones.update(collection_meshes(names.COLLECTION_ESTIMATED))
+    return bones
+
+
+def scanned_bone_objects():
     return collection_meshes(names.COLLECTION_BONES)
+
+
+# ---------------------------------------------------------------- estimated bones (phase 5a)
+
+
+def import_estimated_bones(scene, directory=None):
+    """Create the atlas-estimated bones (tools/ct/estimate_bones.py output) in `bones_estimated`.
+
+    Nothing in bones, discs, cartilage, or muscles is touched. Objects already in
+    `bones_estimated` with the same name are replaced. Each object gets
+    ct_structure = "estimated", its atlas parts, the atlas -> CT fit matrix, and for a femur
+    or humerus extension the scanned bone it continues.
+    """
+    directory = directory or _cache_path(scene, ESTIMATED_DIRECTORY)
+    summary_path = os.path.join(directory, "estimated_bones.json")
+    if not os.path.exists(summary_path):
+        raise ValueError(f"No estimated bones at {directory}; run tools/ct/estimate_bones.py first")
+    with open(summary_path, "r", encoding="utf-8") as handle:
+        summary = json.load(handle)
+    collection = bpy.data.collections.get(names.COLLECTION_ESTIMATED)
+    if collection is None:
+        collection = bpy.data.collections.new(names.COLLECTION_ESTIMATED)
+        scene.collection.children.link(collection)
+    material = _material("Biomechanics CT Estimated Bone", ESTIMATED_COLOR)
+    created = []
+    for name, info in summary["bones"].items():
+        if bpy.data.objects.get(name) is not None and collection.objects.get(name) is None:
+            print(f"Biomechanics CT: {name} already exists outside {collection.name}; not replaced")
+            continue
+        with np.load(os.path.join(directory, f"{name}.npz")) as data:
+            vertices, faces = data["vertices"], data["faces"]
+        old = collection.objects.get(name)
+        if old is not None:
+            mesh_data = old.data
+            bpy.data.objects.remove(old, do_unlink=True)
+            if mesh_data.users == 0:
+                bpy.data.meshes.remove(mesh_data)
+        mesh = bpy.data.meshes.new(name)
+        mesh.vertices.add(len(vertices))
+        mesh.vertices.foreach_set("co", vertices.astype(np.float32).ravel())
+        mesh.loops.add(len(faces) * 3)
+        mesh.loops.foreach_set("vertex_index", faces.astype(np.int32).ravel())
+        mesh.polygons.add(len(faces))
+        mesh.polygons.foreach_set("loop_start", np.arange(0, len(faces) * 3, 3, dtype=np.int32))
+        mesh.polygons.foreach_set("loop_total", np.full(len(faces), 3, dtype=np.int32))
+        mesh.update()
+        mesh.validate()
+        mesh.materials.append(material)
+        obj = bpy.data.objects.new(name, mesh)
+        collection.objects.link(obj)
+        obj.color = ESTIMATED_COLOR
+        obj["ct_structure"] = "estimated"
+        obj[ATLAS_SOURCE_PROPERTY] = json.dumps(info["atlas_parts"])
+        obj[FIT_PROPERTY] = [float(value) for row in info["matrix_atlas_to_ct"] for value in row]
+        obj["biomechanics_atlas_anchor"] = info["anchor"]
+        if name.endswith("_extension"):
+            obj[FOLLOWS_PROPERTY] = name[: -len("_extension")]
+        obj[NEUTRAL_PROPERTY] = _matrix_to_list(obj.matrix_world)
+        created.append(name)
+    return created
 
 
 def _matrix_to_list(matrix):
@@ -290,17 +362,19 @@ def bone_geometry(scene, bone_names=None):
 # ---------------------------------------------------------------- contact graph
 
 
-def _both_fixed(a, b):
-    return a in names.FIXED_BASE and b in names.FIXED_BASE
-
-
 def build_contact_graph(scene):
     """Pairs of bones within CONTACT_MM at the neutral pose; stored on the scene as JSON."""
     missing = missing_fields(scene)
     if missing:
         raise ValueError(f"{len(missing)} collision fields missing; precompute them first")
     bones = bone_geometry(scene)
-    pairs = geometry.contact_graph(bones, CONTACT_MM / _units(scene), exclude=_both_fixed)
+    extends = {name: obj.get(FOLLOWS_PROPERTY) for name, obj in bone_objects().items() if obj.get(FOLLOWS_PROPERTY)}
+
+    def exclude(a, b):
+        # An extension overlaps the scanned bone it continues; the two are welded, not in contact.
+        return extends.get(a) == b or extends.get(b) == a
+
+    pairs = geometry.contact_graph(bones, CONTACT_MM / _units(scene), exclude=exclude)
     rows = [[a, b, round(gap * _units(scene), 2)] for a, b, gap in pairs]
     scene[CONTACTS_PROPERTY] = json.dumps(rows)
     return rows
@@ -328,16 +402,23 @@ def landmark_resolver():
     for name, obj in bone_objects().items():
         atlas = names.to_atlas(name)
         if atlas is not None:
-            meshes[atlas] = [obj]
+            meshes.setdefault(atlas, [obj])
+    for name, obj in bone_objects().items():
+        # A vertebra cut by the scan (C6) uses its whole estimated completion for landmarks.
+        if name.startswith("vertebrae_") and name.endswith("_extension"):
+            atlas = names.to_atlas(name[: -len("_extension")])
+            if atlas is not None:
+                meshes[atlas] = [obj]
     return _LandmarkResolver(meshes, _NamedCollection())
 
 
 def _resolve_point(resolver, atlas_bone, landmark, side):
     """World (neutral) point of an atlas landmark on its CT bone, or raise KeyError / ValueError."""
     ct_bone = names.to_ct(atlas_bone)
-    obj = bone_objects().get(ct_bone) if ct_bone else None
+    obj = resolver.meshes.get(atlas_bone, [None])[0] if ct_bone else None
     if obj is None:
         raise KeyError(f"no CT bone for {atlas_bone}")
+    ct_bone = obj.name
     index = resolver.vertex_index(atlas_bone, landmark, side)
     local = np.array(obj.data.vertices[index].co, dtype=np.float64)
     return ct_bone, geometry.transform_points(neutral_matrix(obj), local[None])[0]
@@ -524,6 +605,92 @@ def derive_muscle_attachments(scene, path=None, report=None):
     return path, totals
 
 
+ATLAS_STRINGS_FILE = "atlas_strings_ct.json"
+ATLAS_LIGAMENT_MECHANICS = {"compliance": 0.3, "slack": 0.02, "mode": "tension"}
+ATLAS_REVIEW_MM = 6.0  # an atlas end this far from the bone it snapped to is flagged
+
+
+def merge_atlas_strings(scene, review_path=None, atlas_path=None, report=None):
+    """Snap the mapped Z-Anatomy muscles and ligaments (tools/ct/map_atlas_strings.py) onto the bone
+    surfaces and store them in the review JSON under "atlas_strings", with review flags."""
+    review_path = review_path or default_attachments_path(scene)
+    atlas_path = atlas_path or _cache_path(scene, ATLAS_STRINGS_FILE)
+    if not os.path.exists(atlas_path):
+        raise ValueError(f"No mapped atlas strings at {atlas_path}; run tools/ct/map_atlas_strings.py")
+    with open(atlas_path, "r", encoding="utf-8") as handle:
+        mapped = json.load(handle)
+    with open(review_path, "r", encoding="utf-8") as handle:
+        document = json.load(handle)
+    units = _units(scene)
+    bones = bone_geometry(scene)
+    estimated = set(collection_meshes(names.COLLECTION_ESTIMATED))
+
+    def snapped(end):
+        bone = bones.get(end["bone"])
+        point = np.array(end["point"], dtype=np.float64)
+        flags = []
+        if bone is None:
+            return None
+        gap = float(geometry.field_distance(bone["field"], bone["matrix_inverse"], point[None])[0]) * units
+        surface = geometry.snap_to_surface(bone["field"], bone["matrix"], bone["matrix_inverse"], point[None])[0]
+        if abs(gap) > ATLAS_REVIEW_MM:
+            flags.append(f"atlas point {gap:.0f} mm from {end['bone']} before snapping")
+        if end["bone"] in estimated:
+            flags.append(f"on estimated bone {end['bone']}")
+        return {"bone": end["bone"], "point_mm": _mm(surface, units), "atlas_bone": end.get("atlas_bone"), "flags": flags}
+
+    muscles, ligaments = [], []
+    for entry in mapped["muscles"]:
+        ends = [snapped(entry["origin"]), snapped(entry["insertion"])]
+        if None in ends:
+            continue
+        muscles.append({"group": entry["group"], "muscle": entry["muscle"], "side": entry["side"], "origin": ends[0],
+                        "insertion": ends[1], "needs_review": ends[0]["flags"] + ends[1]["flags"]})
+    for entry in mapped["ligaments"]:
+        ends = [snapped(end) for end in entry["ends"]]
+        if None in ends:
+            continue
+        ligaments.append({"name": entry["name"], "side": entry["side"], "ends": ends,
+                          "needs_review": ends[0]["flags"] + ends[1]["flags"]})
+    document["atlas_strings"] = {
+        "about": "Z-Anatomy (CC BY-SA 4.0) muscles and ligaments with an end on an estimated bone or on the pelvis, "
+        "femurs, or shoulder girdle, carried by the per-bone atlas fits and snapped to the bone surface. "
+        "Edit or delete entries here; Build Strings reads them.",
+        "muscles": muscles,
+        "ligaments": ligaments,
+    }
+    with open(review_path, "w", encoding="utf-8") as handle:
+        json.dump(document, handle, indent=1)
+    if report is not None:
+        report(f"atlas strings: {len(muscles)} muscle strings, {len(ligaments)} ligaments merged into {review_path}")
+    return len(muscles), len(ligaments)
+
+
+def atlas_specs_from_json(path, units):
+    """(muscle specs, ligament specs) from the review JSON's atlas_strings section."""
+    with open(path, "r", encoding="utf-8") as handle:
+        section = json.load(handle).get("atlas_strings")
+    if not section:
+        return [], []
+    muscles, ligaments = [], []
+    counts = {}
+    for entry in section["muscles"]:
+        counts[entry["group"]] = counts.get(entry["group"], 0) + 1
+        muscles.append({
+            "kind": "muscle", "muscle": entry["group"], "group": "atlas_limb",
+            "label": f"{entry['group']} {counts[entry['group']]:02d}",
+            "points": [(end["bone"], np.array(end["point_mm"], dtype=np.float64) / units) for end in (entry["origin"], entry["insertion"])],
+            "review": bool(entry.get("needs_review")),
+        })
+    for entry in section["ligaments"]:
+        ligaments.append({
+            "kind": "ligament", "muscle": entry["name"], "group": "atlas_ligament", "label": entry["name"],
+            "points": [(end["bone"], np.array(end["point_mm"], dtype=np.float64) / units) for end in entry["ends"]],
+            **ATLAS_LIGAMENT_MECHANICS,
+        })
+    return muscles, ligaments
+
+
 def muscle_specs_from_json(path, units):
     """String specs (see _draw_string) from the review JSON."""
     with open(path, "r", encoding="utf-8") as handle:
@@ -554,11 +721,23 @@ def _mechanics(key):
     return {"compliance": compliance, "slack": slack, "mode": mode}
 
 
+def _cervical_levels():
+    """C1 ... C7, from the first cervical vertebra present (estimated C1-C5 included) down."""
+    bones = bone_objects()
+    levels = [f"C{level}" for level in range(1, 8) if f"vertebrae_C{level}" in bones]
+    return tuple(f"C{level}" for level in range(int(levels[0][1:]), 8)) if levels else ("C6", "C7")
+
+
 def ligament_specs(scene, report=None):
     """Atlas ligament, costal, and cartilage strings resolved on the CT bones."""
     resolver = landmark_resolver()
+    # The scan has disc meshes from C7-T1 down; the estimated neck gets landmark disc springs
+    # (C1-C2 is the atlanto-axial joint, no disc).
+    cervical = [level for level in _cervical_levels() if level != "C1"]
+    neck_discs = disc_strings(segments=[(upper, lower, "vertebra") for upper, lower in zip(cervical, cervical[1:])])
     atlas_entries = (
-        spinal_ligament_strings(vertebrae=("C6", "C7") + ATLAS_SPINE)
+        neck_discs
+        + spinal_ligament_strings(vertebrae=_cervical_levels() + ATLAS_SPINE)
         + pelvic_ligament_strings()
         + costal_ligament_strings()
         + costal_cartilage_strings()
@@ -577,10 +756,12 @@ def ligament_specs(scene, report=None):
         side = "" if entry["side"] == "M" else f" {entry['side']}"
         specs.append(
             {
-                "kind": "ligament",
+                "kind": entry.get("kind", "ligament"),
                 "muscle": entry["muscle"],
                 "group": entry["group"],
                 "label": f"{entry['label']}{side} {entry['name']}",
+                "atlas_label": entry["label"],
+                "side": entry["side"],
                 "points": points,
                 "compliance": entry["compliance"],
                 "slack": entry["slack"],
@@ -717,7 +898,7 @@ def _draw_string(collection, spec, scene, bones):
         hook.object = bone_obj
         hook.vertex_indices_set([index])
         hook.matrix_inverse = bone_obj.matrix_world.inverted()
-    stored = {key: spec[key] for key in ("kind", "muscle", "group", "label", "compliance", "slack", "mode") if key in spec}
+    stored = {key: spec[key] for key in ("kind", "muscle", "group", "label", "atlas_label", "side", "compliance", "slack", "mode") if key in spec}
     stored["points"] = [[bone, _mm(point, units)] for bone, point in spec["points"]]
     obj[STRING_PROPERTY] = json.dumps(stored)
     return obj
@@ -735,6 +916,9 @@ def build_strings(scene, attachments_path=None, report=None):
         derive_muscle_attachments(scene, path, report=report)
     muscles = muscle_specs_from_json(path, units)
     ligaments, skipped = ligament_specs(scene, report=report)
+    atlas_muscles, atlas_ligaments = atlas_specs_from_json(path, units)
+    muscles += atlas_muscles
+    ligaments += atlas_ligaments
     discs, _patterns = disc_specs(scene, report=report)
     bones = dict(bone_objects())
     counts = {}
@@ -780,10 +964,22 @@ def string_counts():
 # ---------------------------------------------------------------- chain package
 
 
-def _body_names():
+def rig_plan(scene):
+    """The topology plan (ct_topology) for the bones present and the scene's base choice."""
+    from . import ct_topology
+
     bones = bone_objects()
-    fixed = [name for name in names.FIXED_BASE if name in bones]
-    free = [name for name in names.FREE_BODIES if name in bones]
+    base = getattr(scene, "biomechanics_ct_base", "none")
+    try:
+        return ct_topology.plan(bones.keys(), base=base)
+    except ValueError:
+        return ct_topology.plan(bones.keys(), base="none")
+
+
+def _body_names(scene):
+    plan = rig_plan(scene)
+    fixed = list(plan["fixed"])
+    free = [name for name in plan["bodies"] if name not in fixed]
     return fixed, free
 
 
@@ -806,12 +1002,138 @@ def _joint_samples(points, distances, units, count=COLLISION_SAMPLES):
     return points[chosen]
 
 
+WELD_SPREAD_MM = 15.0
+LIMB_JOINTS = (
+    ("femur_{side}_extension", "tibia_{side}"),  # knee
+    ("tibia_{side}", "fibula_{side}"),
+    ("tibia_{side}", "foot_{side}"),  # ankle
+    ("humerus_{side}_extension", "ulna_{side}"),  # elbow
+    ("ulna_{side}", "radius_{side}"),
+    ("radius_{side}", "hand_{side}"),  # wrist
+)
+PASSIVE_TONE_COMPLIANCE = 500.0
+# Warm-started ligament forces without contact memory kept the full-body chain creeping
+# (bones 15 mm and ligaments 80 % past rest after 250 solves); without warm start the same
+# pulls settle in tens of solves. Gravity is off, so there is no steady load to carry over.
+CT_WARM_START = 0.0
+
+
+def _joined(plan, a, b):
+    pair = {a, b}
+    if any({joint["a"], joint["b"]} == pair for joint in plan["joints"]):
+        return True
+    for x, y in LIMB_JOINTS:
+        for side in ("left", "right"):
+            if {x.format(side=side), y.format(side=side)} == pair:
+                return False  # limb joints keep their contact pair: it stops the bones overlapping when bent
+    return any(set(weld) == pair for weld in plan.get("welds", []))
+
+
+def _ligament_centers(scene):
+    """Mean neutral point of every ligament label's attachments, keyed (atlas label, side)."""
+    groups = {}
+    for spec in string_specs(scene):
+        if spec.get("kind") == "ligament" and spec.get("atlas_label"):
+            for _bone, point in spec["points"]:
+                groups.setdefault((spec["atlas_label"], spec.get("side", "M")), []).append(point)
+    return {key: np.mean(points, axis=0) for key, points in groups.items()}
+
+
+def _joint_constraints(scene, plan, order, index_of, neutral, centers, bones, units):
+    """Zero-length near-rigid links: ball joints (ct_topology) and three-point welds of extensions."""
+    from . import ct_topology
+
+    rows, labels = [], []
+    world = {}
+
+    def points(name):
+        if name not in world:
+            world[name] = geometry.transform_points(neutral[name], proxy_geometry(bones[name], scene)[0])
+        return world[name]
+
+    def local(name, point):
+        matrix = neutral[name]
+        return matrix[:3, :3].T @ (point - matrix[:3, 3]) - centers[name]
+
+    def link(a, b, point, label):
+        if a not in index_of or b not in index_of:
+            return
+        rows.append((index_of[a], index_of[b], local(a, point), local(b, point), 0.0, ct_topology.JOINT_COMPLIANCE, 0.0, 0))
+        labels.append(label)
+
+    ligament_centers = _ligament_centers(scene)
+    report = []
+    for joint in plan["joints"]:
+        if joint["a"] not in index_of or joint["b"] not in index_of:
+            continue
+        distances = None
+        if joint["method"] == "sphere_fit":
+            other = joint["a"] if joint["fit"] == joint["b"] else joint["b"]
+            field = bone_field(bones[other], scene)
+            distances = {joint["fit"]: geometry.field_distance(field, np.linalg.inv(neutral[other]), points(joint["fit"]))}
+        center, info = ct_topology.joint_center(
+            joint, {joint["a"]: points(joint["a"]), joint["b"]: points(joint["b"])}, distances, ligament_centers, units_per_mm=1.0 / units
+        )
+        link(joint["a"], joint["b"], center, f"joint {joint['name']}")
+        report.append(f"{joint['name']}: {info['method']}" + (f" r={info['radius'] * units:.1f} mm" if "radius" in info else ""))
+    # Limb hinges held only by ligaments came apart under a single muscle (biceps dislocated the
+    # forearm at the elbow): a ball joint at the contact midpoint keeps them articulated.
+    have = set(index_of)
+    joined = {frozenset((joint["a"], joint["b"])) for joint in plan["joints"]}
+    for a, b in LIMB_JOINTS:
+        for side in ("left", "right"):
+            a_name, b_name = a.format(side=side), b.format(side=side)
+            if a_name not in have or b_name not in have or frozenset((a_name, b_name)) in joined:
+                continue
+            joint = {"name": f"{a_name}-{b_name}", "a": a_name, "b": b_name, "method": "contact_mid"}
+            center, info = ct_topology.joint_center(joint, {a_name: points(a_name), b_name: points(b_name)}, units_per_mm=1.0 / units)
+            link(a_name, b_name, center, f"joint {joint['name']}")
+            report.append(f"{joint['name']}: contact_mid")
+    for bone, extension in plan.get("welds", []):
+        if bone not in index_of or extension not in index_of:
+            continue
+        # Three non-collinear zero-length links across the overlap make the pair one rigid piece.
+        field = bone_field(bones[bone], scene)
+        ext_points = points(extension)
+        near = ext_points[geometry.field_distance(field, np.linalg.inv(neutral[bone]), ext_points) <= 6.0 / units]
+        if len(near) < 3:
+            near = ext_points
+        center = near.mean(axis=0)
+        _u, _s, vt = np.linalg.svd(ext_points - ext_points.mean(axis=0), full_matrices=False)
+        spread = WELD_SPREAD_MM / units
+        for offset in (np.zeros(3), vt[1] * spread, vt[2] * spread + vt[0] * spread):
+            link(bone, extension, center + offset, f"weld {extension}")
+    print("Biomechanics CT joints: " + "; ".join(report))
+    return rows, labels
+
+
+def _holds(scene, plan, index_of, fixed):
+    """The anchor's hold, plus a very soft hold toward the start pose on every other free body.
+
+    Passive tone: with nothing fixed, bones that only muscles hold in place (the scapulae,
+    the limbs) otherwise drift under any pull. Compliance biomechanics_ct_passive_tone
+    (0 turns it off); the anchor keeps its own, stiffer hold.
+    """
+    holds = []
+    anchor = plan.get("anchor")
+    if anchor and anchor in index_of:
+        holds.append({"body": index_of[anchor], **plan["anchor_hold"]})
+    tone = getattr(scene, "biomechanics_ct_passive_tone", PASSIVE_TONE_COMPLIANCE)
+    if tone > 0.0:
+        for name, index in index_of.items():
+            if name != anchor and name not in fixed:
+                holds.append({"body": index, "position_compliance": tone, "rotation_compliance": tone})
+    return holds
+
+
 def build_package(scene, directory):
     """Export bodies, constraints, muscles, and contact pairs of the CT rig as a chain package."""
     units = _units(scene)
     bones = bone_objects()
-    fixed, free = _body_names()
+    plan = rig_plan(scene)
+    fixed, free = _body_names(scene)
     order = fixed + free
+    followers = dict(plan["followers"])
     index_of = {name: index for index, name in enumerate(order)}
     centers, neutral, positions, quaternions, radii, field_paths = {}, {}, [], [], [], {}
     from .chain_solver import matrix_to_quat
@@ -834,7 +1156,7 @@ def build_package(scene, directory):
 
     def attach(bone, neutral_point):
         """(body index, body-local offset) for a point on `bone`; followers ride on their leader."""
-        body = bone if bone in index_of else names.FOLLOWERS.get(bone)
+        body = bone if bone in index_of else followers.get(bone)
         if body is None or body not in index_of:
             return None
         # A follower sits rigidly on its leader, so its neutral point is expressed in the leader's frame.
@@ -876,13 +1198,19 @@ def build_package(scene, directory):
                 c_rows.append((a, b, local_a, local_b, rest, spec.get("compliance", 0.5), spec.get("slack", 0.0), {"both": 0, "tension": 1, "compression": 2}[mode]))
                 c_names.append(spec["label"])
 
+    joint_rows, joint_names = _joint_constraints(scene, plan, order, index_of, neutral, centers, bones, units)
+    c_rows += joint_rows
+    c_names += joint_names
+
     margin = scene.biomechanics_chain_margin_mm / units
     pairs, pair_margins = [], []
     pair_samples = {}
     proxies = {}
     for a_name, b_name, _gap in contact_pairs(scene):
-        if a_name not in index_of or b_name not in index_of or _both_fixed(a_name, b_name):
+        if a_name not in index_of or b_name not in index_of or (a_name in fixed and b_name in fixed):
             continue
+        if _joined(plan, a_name, b_name):
+            continue  # a ball joint or weld holds this pair; contact would fight it
         a, b = index_of[a_name], index_of[b_name]
         for name in (a_name, b_name):
             if name not in proxies:
@@ -923,7 +1251,10 @@ def build_package(scene, directory):
         "muscle_groups": [[group, ""] for group in groups],
         "muscle_group_labels": groups,
         "field_paths": field_paths,
-        "holds": [],
+        "holds": _holds(scene, plan, index_of, fixed),
+        "rig_base": plan["base"],
+        "warm_start": CT_WARM_START,
+        "joints": [joint["name"] for joint in plan["joints"]] + [f"weld {a}" for a, _b in plan.get("welds", [])],
         "scene": "ct",
     }
 
@@ -1043,7 +1374,7 @@ class SolverLink:
         for obj in collection_meshes(names.COLLECTION_CARTILAGE).values():
             self.start_matrices[obj.name] = obj.matrix_world.copy()
         self.followers = []
-        for follower, leader in names.FOLLOWERS.items():
+        for follower, leader in rig_plan(scene)["followers"].items():
             follower_obj = bpy.data.objects.get(follower)
             leader_obj = bones.get(leader)
             if follower_obj is not None and leader_obj is not None and leader in self.order:
@@ -1454,7 +1785,50 @@ def _update_test_activation(scene, _context):
         _link.set_activations({scene.biomechanics_ct_test_muscle: scene.biomechanics_ct_test_activation})
 
 
+class BIOMECHANICS_OT_ct_import_estimated(bpy.types.Operator):
+    """Add the atlas-estimated bones (legs, arms, head, neck, femur/humerus/C6 completions) to bones_estimated"""
+
+    bl_idname = "biomechanics.ct_import_estimated"
+    bl_label = "Import Estimated Bones"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return is_ct_scene(context.scene) and not solver_running()
+
+    def execute(self, context):
+        try:
+            created = import_estimated_bones(context.scene)
+        except ValueError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{len(created)} estimated bones in {names.COLLECTION_ESTIMATED}; precompute collision fields next")
+        return {"FINISHED"}
+
+
+class BIOMECHANICS_OT_ct_merge_atlas_strings(bpy.types.Operator):
+    """Add the mapped Z-Anatomy muscles and ligaments of the new bones to the attachments file"""
+
+    bl_idname = "biomechanics.ct_merge_atlas_strings"
+    bl_label = "Add Atlas Strings"
+
+    @classmethod
+    def poll(cls, context):
+        return is_ct_scene(context.scene) and not solver_running()
+
+    def execute(self, context):
+        try:
+            muscles, ligaments = merge_atlas_strings(context.scene)
+        except (ValueError, OSError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{muscles} atlas muscle strings and {ligaments} ligaments added; Build Strings to draw them")
+        return {"FINISHED"}
+
+
 CLASSES = (
+    BIOMECHANICS_OT_ct_import_estimated,
+    BIOMECHANICS_OT_ct_merge_atlas_strings,
     BIOMECHANICS_OT_ct_store_neutral,
     BIOMECHANICS_OT_ct_reset_neutral,
     BIOMECHANICS_OT_ct_precompute_fields,
@@ -1473,6 +1847,8 @@ PROPERTIES = (
     "biomechanics_ct_muscle_strength_mm",
     "biomechanics_ct_joint_limits",
     "biomechanics_ct_pose_predictor",
+    "biomechanics_ct_base",
+    "biomechanics_ct_passive_tone",
     "biomechanics_ct_test_muscle",
     "biomechanics_ct_test_activation",
 )
@@ -1501,6 +1877,24 @@ def register_ct_properties():
         name="Disc Bulge", description="Scale of the outward bulge where a disc is squeezed", default=1.0, min=0.0, soft_max=3.0
     )
     scene.biomechanics_ct_show_pairs = bpy.props.BoolProperty(name="Show Contact Pairs", default=False)
+    scene.biomechanics_ct_passive_tone = bpy.props.FloatProperty(
+        name="Passive Tone",
+        description="Compliance of a very soft hold of every free bone toward its start pose (larger is softer; 0 is off). "
+        "Keeps bones that only muscles hold (scapulae, limbs) from drifting",
+        default=PASSIVE_TONE_COMPLIANCE,
+        min=0.0,
+        soft_max=1000.0,
+    )
+    scene.biomechanics_ct_base = bpy.props.EnumProperty(
+        name="Base",
+        description="Which bones stay fixed in the solver",
+        items=(
+            ("none", "None (all bones move)", "Every bone moves; a soft hold on the sacrum keeps the skeleton in place"),
+            ("feet", "Feet", "Both feet fixed: standing"),
+            ("pelvis", "Pelvis", "Sacrum, hips, and femurs fixed (the original spine rig)"),
+        ),
+        default="none",
+    )
     scene.biomechanics_ct_pose_predictor = bpy.props.BoolProperty(
         name="Pose Predictor",
         description="On every activation change, jump to the learned equilibrium pose "

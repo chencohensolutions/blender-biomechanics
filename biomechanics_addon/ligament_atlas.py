@@ -240,9 +240,10 @@ def _segments_with_sacrum(vertebrae=None):
     yield vertebrae[-1], "sacrum", "sacrum"
 
 
-def disc_strings():
+def disc_strings(segments=None):
+    """Disc spring patterns; segments: [(upper, lower, lower kind)] (default T01-T02 ... L5-S1)."""
     entries = []
-    for upper, lower, lower_kind in _segments_with_sacrum():
+    for upper, lower, lower_kind in (_segments_with_sacrum() if segments is None else segments):
         if lower_kind == "sacrum":
             lower_center = (lower, sacral_endplate())
             lower_rim = sacral_endplate
