@@ -77,6 +77,9 @@ MUSCLE_SAMPLE_POINTS = 120000
 DISC_BAND_MM = 2.0
 COLLISION_SAMPLES = 1200
 TICK = 1.0 / 60.0
+# Learned bundles must match the exported package (bodies, pairs, muscle groups): versioned with it.
+LIMITS_BUNDLE = "ct_joint_limits_fullbody_2"
+PREDICTOR_BUNDLE = "ct_pose_predictor_fullbody_2"
 DISC_INTERVAL = 1.0 / 20.0
 LIGAMENT_COLOR = (0.1, 0.35, 1.0, 1.0)
 CARTILAGE_COLOR = (0.55, 0.8, 1.0, 1.0)
@@ -1523,10 +1526,10 @@ class SolverLink:
                    "--settle-mm", f"{scene.biomechanics_ct_settle_mm:g}", "--max-solves", str(scene.biomechanics_ct_max_solves)]
         if scene.biomechanics_ct_pose_predictor:
             # Off by default: the predictor is trained on this package's bodies and muscle groups.
-            command += ["--predictor", _cache_path(scene, os.path.join("ct_pose_predictor", "pose_predictor.npz"))]
+            command += ["--predictor", _cache_path(scene, os.path.join(PREDICTOR_BUNDLE, "pose_predictor.npz"))]
         if scene.biomechanics_ct_joint_limits:
             # Off by default: the networks must be trained on this package's bodies and pairs.
-            command += ["--limits", _cache_path(scene, "ct_joint_limits")]
+            command += ["--limits", _cache_path(scene, LIMITS_BUNDLE)]
         self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, cwd=str(REPOSITORY))
         self.log_path = log_path
 
@@ -2053,7 +2056,7 @@ def register_ct_properties():
     scene.biomechanics_ct_pose_predictor = bpy.props.BoolProperty(
         name="Pose Predictor",
         description="On every activation change, jump to the learned equilibrium pose "
-        "(biomechanics_cache/ct_pose_predictor) and let the solver correct it",
+        "(biomechanics_cache/ct_pose_predictor_fullbody_2) and let the solver correct it",
         default=False,
     )
     scene.biomechanics_ct_joint_limits = bpy.props.BoolProperty(
