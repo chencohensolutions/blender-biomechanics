@@ -51,9 +51,13 @@ MUSCLES = {
     "latissimus_dorsi": {"pattern": "converge", "insertion": ["humerus_{side}", "humerus_{side}_extension"], "group": "shoulder"},
     "pectoralis_major": {"pattern": "converge", "insertion": ["humerus_{side}", "humerus_{side}_extension"], "group": "shoulder"},
     # The trapezius and levator scapulae meshes lie on the ribs without attaching to them.
-    "trapezius": {"pattern": "converge", "insertion": ["clavicula_{side}", "scapula_{side}"], "group": "shoulder", "exclude": ["rib_"]},
+    "trapezius": {"pattern": "converge", "insertion": ["clavicula_{side}", "scapula_{side}"], "group": "shoulder", "exclude": ["rib_"],
+                  # the scan cuts the upper trapezius, and its thoracic origin is an aponeurosis over the
+                  # spinous processes: reach the vertebrae within 12 mm and add the Z-Anatomy origins (occiput)
+                  "reach": {"prefix": "vertebrae_", "mm": 12.0}, "atlas_origins": True},
     "serratus_anterior": {"pattern": "converge", "insertion": ["scapula_{side}"], "group": "shoulder"},
-    "levator_scapulae": {"pattern": "converge", "insertion": ["scapula_{side}"], "group": "shoulder", "exclude": ["rib_"]},
+    "levator_scapulae": {"pattern": "converge", "insertion": ["scapula_{side}"], "group": "shoulder", "exclude": ["rib_"],
+                         "atlas_origins": True},  # C1-C4 transverse processes (estimated bones), above the scan
     "sternocleidomastoid": {"pattern": "converge", "insertion": ["sternum", "clavicula_{side}"], "group": "neck", "origin_fallback": False},  # mastoid not in the scan
     "anterior_scalene": {"pattern": "converge", "insertion": ["rib_{side}_1"], "group": "neck"},
     "middle_scalene": {"pattern": "converge", "insertion": ["rib_{side}_1"], "group": "neck"},

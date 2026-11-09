@@ -619,6 +619,13 @@ def derive_muscle_attachments(scene, path=None, report=None):
             contacts = [contact for contact in contacts if not contact["bone"].startswith(tuple(config.get("exclude", ())))]
             if _enough_contacts(contacts, config):
                 break
+        reach = config.get("reach")
+        if reach:
+            # an aponeurotic origin: bones of this kind within reach of the mesh count as attachments
+            near_bones = {name: bone for name, bone in bones.items() if name.startswith(reach["prefix"])}
+            extra = geometry.muscle_contacts(points, near_bones, reach["mm"] * unit, ATTACH_CLUSTER_MM * unit, ATTACH_MIN_POINTS)
+            have = {contact["bone"] for contact in contacts}
+            contacts += [dict(contact, source="aponeurosis") for contact in extra if contact["bone"] not in have]
         notes = []
         if contact_mm > ATTACH_CONTACT_MM:
             notes.append(f"patches found only within {contact_mm:g} mm of bone (segmentation gap)")
@@ -660,6 +667,13 @@ def derive_muscle_attachments(scene, path=None, report=None):
                 fallback_reason = f"insertion is the {bone} point nearest the muscle: no contact patch (tendon not in the scan)"
                 notes.append(f"no contact on {bone}: insertion is its point nearest the muscle ({distances.min() * units:.0f} mm away)")
         off_insertion = [region for region in atlas_regions if region["bone"] not in insertion]
+        if config.get("atlas_origins") and off_insertion:
+            have = {contact["bone"] for contact in contacts}
+            for region in off_insertion:
+                if region["bone"] not in have:
+                    contacts.append({"bone": region["bone"], "point": _snap(bones[region["bone"]], region["point"]), "count": 0,
+                                     "spread": 0.0, "source": "atlas_region"})
+            notes.append("origins above the scan from the Z-Anatomy regions")
         if config["pattern"] == "converge" and off_insertion and not any(contact["bone"] not in insertion for contact in contacts):
             # no origin patch either: the Z-Anatomy origin regions (sternocleidomastoid on the sternum
             # and clavicle, rectus abdominis on the ribs ...) give one string each
