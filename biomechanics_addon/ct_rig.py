@@ -1122,6 +1122,29 @@ def add_pulleys(specs, units, report=None):
     return added
 
 
+def _region(bone):
+    """Body region of a bone: the arm or leg of a side, the head and neck, or the trunk."""
+    for stem in ("clavicula", "scapula", "humerus", "radius", "ulna", "hand"):
+        if bone.startswith(stem + "_"):
+            return "arm_" + ("left" if "left" in bone else "right")
+    for stem in ("femur", "patella", "tibia", "fibula", "foot"):
+        if bone.startswith(stem + "_"):
+            return "leg_" + ("left" if "left" in bone else "right")
+    if bone in ("skull", "mandible", "hyoid") or bone.startswith("vertebrae_C"):
+        return "head"
+    return "trunk"
+
+
+def route_bones(spec, bones):
+    """Bones a string may wrap or hug: those of the regions its own attachments are in.
+
+    A raised arm passes close to the head, and without this a biceps string got a via point
+    on the skull.
+    """
+    regions = {_region(bone) for bone, _point in spec["points"]}
+    return {name: bone for name, bone in bones.items() if _region(name) in regions}
+
+
 def wrap_specs(specs, bones, units, report=None):
     """Route strings around bones: wherever a segment passes through (or within WRAP_CLEARANCE_MM
     of) a bone, insert a via point on that bone's surface, lifted to the clearance, and check the
@@ -1133,7 +1156,8 @@ def wrap_specs(specs, bones, units, report=None):
     """
     clearance = WRAP_CLEARANCE_MM / units
     end_skip = 6.0 / units
-    boxes = {name: (bone["points"].min(axis=0) - clearance, bone["points"].max(axis=0) + clearance) for name, bone in bones.items()}
+    all_boxes = {name: (bone["points"].min(axis=0) - clearance, bone["points"].max(axis=0) + clearance) for name, bone in bones.items()}
+    boxes = all_boxes
 
     def worst_hit(bone_a, a, bone_b, b):
         t = np.linspace(0.0, 1.0, WRAP_SAMPLES)[1:-1]
@@ -1181,6 +1205,7 @@ def wrap_specs(specs, bones, units, report=None):
     for spec in specs:
         if spec.get("kind") != "muscle":
             continue
+        boxes = {name: all_boxes[name] for name in route_bones(spec, bones)}
         points = list(spec["points"])
         added = 0
         segment = 0
@@ -1236,7 +1261,12 @@ def build_strings(scene, attachments_path=None, report=None):
     # Strings that leave the body get via points along the nearest bone (CT-mesh muscles keep
     # the path through their own mesh).
     ct_mesh_muscles = {spec["muscle"] for spec in muscles if spec.get("follow_body") is False}
-    hug_specs(muscles, geometry_now, units, skip_muscles=ct_mesh_muscles, report=report)
+    hugged = 0
+    for spec in muscles:
+        # one string at a time, so each only hugs bones of its own regions (route_bones)
+        hugged += hug_specs([spec], route_bones(spec, geometry_now), units, skip_muscles=ct_mesh_muscles)
+    if report is not None:
+        report(f"pulled {hugged} muscle strings onto the body")
     discs, _patterns = disc_specs(scene, report=report)
     bones = dict(bone_objects())
     counts = {}
