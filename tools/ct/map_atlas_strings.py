@@ -58,6 +58,7 @@ ALIASES = {
     "medial head of gastrocnemius": "triceps surae", "soleus": "triceps surae",
 }
 AXIAL = re.compile(r"^(vertebrae_[CTL]\d+|rib_(left|right)_\d+|sternum)$")
+MIRROR_TRY_MM = 8.0
 SIDE_SUFFIX = re.compile(r"\.(l|r)$")
 
 
@@ -118,7 +119,22 @@ def main():
     extension_of = {name: name[: -len("_extension")] for name in estimated if name.endswith("_extension")}
 
     def place(atlas_points, side="M"):
-        """Scene bone and CT point of an atlas point set (centroid), by the nearest atlas bone of that side."""
+        """Scene bone and CT point of an atlas point set, by the nearest atlas bone of that side.
+
+        A few Z-Anatomy regions carry the wrong side suffix (the left biceps short head sits on the
+        right coracoid): when a sided region is far from every bone of its side, its mirror image
+        across the atlas midline (x -> -x) is tried and the closer placement kept.
+        """
+        placed = place_once(atlas_points, side)
+        if side != "M" and placed["atlas_distance_mm"] > MIRROR_TRY_MM:
+            mirrored = np.asarray(atlas_points, dtype=np.float64) * np.array([-1.0, 1.0, 1.0])
+            alternative = place_once(mirrored, side)
+            if alternative["atlas_distance_mm"] < placed["atlas_distance_mm"]:
+                alternative["mirrored"] = True
+                return alternative
+        return placed
+
+    def place_once(atlas_points, side="M"):
         atlas_points = np.asarray(atlas_points, dtype=np.float64)
         center = atlas_points.mean(axis=0)
         tree, side_labels = trees.get(side, trees["M"])
