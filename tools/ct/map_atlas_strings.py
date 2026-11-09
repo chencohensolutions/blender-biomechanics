@@ -105,17 +105,25 @@ def main():
         vertices = trimesh.load(atlas_dir / index[part], process=False).vertices
         points.append(vertices)
         labels.extend([part] * len(vertices))
-    tree = cKDTree(np.concatenate(points))
+    all_points = np.concatenate(points)
     labels = np.array(labels)
+    part_side = np.array(["L" if label.endswith(".l") else ("R" if label.endswith(".r") else "M") for label in labels])
+    # A left muscle's region may only land on left or midline bones (and the reverse): with the
+    # arms raised, a left region near the head was otherwise matched to a right bone.
+    trees = {}
+    for side in ("L", "R", "M"):
+        mask = np.ones(len(labels), dtype=bool) if side == "M" else (part_side == side) | (part_side == "M")
+        trees[side] = (cKDTree(all_points[mask]), labels[mask])
     estimated_names = set(estimated)
     extension_of = {name: name[: -len("_extension")] for name in estimated if name.endswith("_extension")}
 
-    def place(atlas_points):
-        """Scene bone and CT point of an atlas point set (centroid), by the nearest atlas bone."""
+    def place(atlas_points, side="M"):
+        """Scene bone and CT point of an atlas point set (centroid), by the nearest atlas bone of that side."""
         atlas_points = np.asarray(atlas_points, dtype=np.float64)
         center = atlas_points.mean(axis=0)
+        tree, side_labels = trees.get(side, trees["M"])
         distances, nearest = tree.query(atlas_points, k=1)
-        parts, counts = np.unique(labels[nearest], return_counts=True)
+        parts, counts = np.unique(side_labels[nearest], return_counts=True)
         part = parts[int(np.argmax(counts))]
         scene_bone, matrix = owner[part]
         point = matrix[:3, :3] @ center + matrix[:3, 3]
@@ -155,7 +163,7 @@ def main():
         else:
             centers = [np.mean(region["points"], axis=0) for region in insertions]
             pairs = [(origin, insertions[int(np.argmin([np.linalg.norm(np.mean(origin["points"], axis=0) - c) for c in centers]))]) for origin in origins]
-        placed = [(place(origin["points"]), place(insertion["points"]), origin, insertion) for origin, insertion in pairs]
+        placed = [(place(origin["points"], side), place(insertion["points"], side), origin, insertion) for origin, insertion in pairs]
         if not interesting([end["bone"] for o, i, _a, _b in placed for end in (o, i)]):
             skipped["not_new_region"] += 1
             continue
@@ -191,7 +199,9 @@ def main():
         _u, _s, vt = np.linalg.svd(points - center, full_matrices=False)
         along = (points - center) @ vt[0]
         low, high = np.quantile(along, [0.1, 0.9])
-        ends = [place(points[along <= low]), place(points[along >= high])]
+        name_side = SIDE_SUFFIX.search(ligament["name"])
+        ligament_side = name_side.group(1).upper() if name_side else "M"
+        ends = [place(points[along <= low], ligament_side), place(points[along >= high], ligament_side)]
         if ends[0]["bone"] == ends[1]["bone"]:
             ligament_skipped["same_bone"] += 1
             continue
@@ -206,7 +216,7 @@ def main():
     # meshes: their tendon ends are not in the scan, and the add-on takes those ends from here.
     regions_ct = []
     for region in attachments["regions"]:
-        placed_region = place(region["points"])
+        placed_region = place(region["points"], region["side"])
         regions_ct.append({
             "muscle": region["muscle"],
             "core": core_name(region["muscle"]),

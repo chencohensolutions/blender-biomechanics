@@ -615,6 +615,8 @@ def derive_muscle_attachments(scene, path=None, report=None):
         points = geometry.subsample(geometry.transform_points(_np_matrix(obj.matrix_world), local_vertices(obj)), MUSCLE_SAMPLE_POINTS)
         for contact_mm in ATTACH_CONTACT_TIERS_MM:
             contacts = geometry.muscle_contacts(points, bones, contact_mm * unit, ATTACH_CLUSTER_MM * unit, ATTACH_MIN_POINTS)
+            # bones the muscle lies on but does not attach to (config "exclude": name prefixes)
+            contacts = [contact for contact in contacts if not contact["bone"].startswith(tuple(config.get("exclude", ())))]
             if _enough_contacts(contacts, config):
                 break
         notes = []

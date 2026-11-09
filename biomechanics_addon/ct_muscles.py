@@ -50,9 +50,10 @@ MUSCLES = {
     },
     "latissimus_dorsi": {"pattern": "converge", "insertion": ["humerus_{side}", "humerus_{side}_extension"], "group": "shoulder"},
     "pectoralis_major": {"pattern": "converge", "insertion": ["humerus_{side}", "humerus_{side}_extension"], "group": "shoulder"},
-    "trapezius": {"pattern": "converge", "insertion": ["clavicula_{side}", "scapula_{side}"], "group": "shoulder"},
+    # The trapezius and levator scapulae meshes lie on the ribs without attaching to them.
+    "trapezius": {"pattern": "converge", "insertion": ["clavicula_{side}", "scapula_{side}"], "group": "shoulder", "exclude": ["rib_"]},
     "serratus_anterior": {"pattern": "converge", "insertion": ["scapula_{side}"], "group": "shoulder"},
-    "levator_scapulae": {"pattern": "converge", "insertion": ["scapula_{side}"], "group": "shoulder"},
+    "levator_scapulae": {"pattern": "converge", "insertion": ["scapula_{side}"], "group": "shoulder", "exclude": ["rib_"]},
     "sternocleidomastoid": {"pattern": "converge", "insertion": ["sternum", "clavicula_{side}"], "group": "neck", "origin_fallback": False},  # mastoid not in the scan
     "anterior_scalene": {"pattern": "converge", "insertion": ["rib_{side}_1"], "group": "neck"},
     "middle_scalene": {"pattern": "converge", "insertion": ["rib_{side}_1"], "group": "neck"},
