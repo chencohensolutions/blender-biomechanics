@@ -1718,6 +1718,8 @@ class SolverLink:
         self.state.poses[:, :3] = arrays["body_position"]
         self.state.poses[:, 3:] = arrays["body_quaternion"]
         self.last_seq = None
+        self.written = {}  # bone name -> matrix the solver last wrote (to tell the user's moves apart)
+        self.handle = None  # bone the user grabbed (Move Bones), held at its pose by the solver
         self.started = time.perf_counter()
         self.frames_written = 0
         bones = bone_objects()
@@ -1772,6 +1774,20 @@ class SolverLink:
                 values[self.groups.index(group)] = float(np.clip(value, 0.0, 1.0))
         self.state.set_activations(values)
 
+    def hold(self, name, matrix):
+        """Pin bone `name` at the user's matrix: the solver pulls it there and the rest follows."""
+        from .chain_solver import matrix_to_quat
+
+        index = self.order.index(name)
+        array = _np_matrix(matrix)
+        center = array[:3, :3] @ self.centers[name] + array[:3, 3]
+        self.handle = name
+        self.state.set_target(index, np.concatenate((center, matrix_to_quat(array[:3, :3]))))
+
+    def release(self):
+        self.handle = None
+        self.state.set_target(-1, np.zeros(7))
+
     def reset(self):
         self.state.activations[:] = 0.0
         self.state.set_command(RESET)
@@ -1790,6 +1806,9 @@ class SolverLink:
             obj = bones.get(name)
             if obj is None:
                 continue
+            if name == self.handle:
+                written[name] = obj.matrix_world.copy()  # the user holds this bone; the solver follows it
+                continue
             rotation = quat_to_matrix(poses[index, 3:])
             matrix = np.eye(4)
             matrix[:3, :3] = rotation
@@ -1797,6 +1816,7 @@ class SolverLink:
             blender_matrix = _to_blender_matrix(matrix)
             obj.matrix_world = blender_matrix
             written[name] = blender_matrix
+            self.written[name] = blender_matrix.copy()
         for follower_name, leader, relative in self.followers:
             follower = bpy.data.objects.get(follower_name)
             leader_matrix = written.get(leader)
@@ -1959,6 +1979,35 @@ def _pid_alive(pid):
     except OSError:
         return False
     return True
+
+
+def _moved_by_user(link_, obj):
+    written = link_.written.get(obj.name)
+    if written is None:
+        return False
+    current = obj.matrix_world
+    return any(abs(current[row][col] - written[row][col]) > 1e-6 for row in range(4) for col in range(4))
+
+
+@bpy.app.handlers.persistent
+def _ct_move_bones(scene, depsgraph):
+    """Move Bones: a bone the user moves (G / R) becomes the solver's handle at its new pose."""
+    if _link is None or not getattr(scene, "biomechanics_ct_move_bones", False):
+        return
+    order = set(_link.order) - _link.fixed
+    for update in depsgraph.updates:
+        obj = getattr(update.id, "original", update.id)
+        if not isinstance(obj, bpy.types.Object) or obj.name not in order:
+            continue
+        if obj.name == _link.handle or _moved_by_user(_link, obj):
+            _link.hold(obj.name, obj.matrix_world)
+            _link.written[obj.name] = obj.matrix_world.copy()
+            return
+
+
+def _update_move_bones(scene, _context):
+    if _link is not None and not scene.biomechanics_ct_move_bones and _link.handle is not None:
+        _link.release()
 
 
 def start_solver(scene):
@@ -2175,6 +2224,21 @@ class BIOMECHANICS_OT_ct_merge_extensions(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class BIOMECHANICS_OT_ct_release_bone(bpy.types.Operator):
+    """Let go of the bone you moved: the skeleton settles back under its muscles and ligaments"""
+
+    bl_idname = "biomechanics.ct_release_bone"
+    bl_label = "Release Bone"
+
+    @classmethod
+    def poll(cls, _context):
+        return _link is not None and _link.handle is not None
+
+    def execute(self, _context):
+        _link.release()
+        return {"FINISHED"}
+
+
 class BIOMECHANICS_OT_ct_merge_atlas_strings(bpy.types.Operator):
     """Add the mapped Z-Anatomy muscles and ligaments of the new bones to the attachments file"""
 
@@ -2199,6 +2263,7 @@ CLASSES = (
     BIOMECHANICS_OT_ct_import_estimated,
     BIOMECHANICS_OT_ct_merge_extensions,
     BIOMECHANICS_OT_ct_merge_atlas_strings,
+    BIOMECHANICS_OT_ct_release_bone,
     BIOMECHANICS_OT_ct_store_neutral,
     BIOMECHANICS_OT_ct_reset_neutral,
     BIOMECHANICS_OT_ct_precompute_fields,
@@ -2220,6 +2285,7 @@ PROPERTIES = (
     "biomechanics_ct_base",
     "biomechanics_ct_passive_tone",
     "biomechanics_ct_settle_mm",
+    "biomechanics_ct_move_bones",
     "biomechanics_ct_max_solves",
     "biomechanics_ct_test_muscle",
     "biomechanics_ct_test_activation",
@@ -2256,6 +2322,13 @@ def register_ct_properties():
         default=PASSIVE_TONE_COMPLIANCE,
         min=0.0,
         soft_max=1000.0,
+    )
+    scene.biomechanics_ct_move_bones = bpy.props.BoolProperty(
+        name="Move Bones",
+        description="Grab any bone with G (move) or R (rotate): the solver holds it where you put it and the "
+        "rest of the skeleton follows through its joints, ligaments, and muscles",
+        default=False,
+        update=_update_move_bones,
     )
     scene.biomechanics_ct_settle_mm = bpy.props.FloatProperty(
         name="Settle (mm)", description="The solver stops once no bone moves more than this per solve", default=0.01, min=0.001, soft_max=0.1,
@@ -2307,8 +2380,16 @@ def unregister_ct_properties():
             delattr(bpy.types.Scene, name)
 
 
+def _remove_move_handler():
+    for handler in list(bpy.app.handlers.depsgraph_update_post):
+        if getattr(handler, "__name__", "") == "_ct_move_bones":
+            bpy.app.handlers.depsgraph_update_post.remove(handler)
+
+
 def register_ct():
     register_ct_properties()
+    _remove_move_handler()
+    bpy.app.handlers.depsgraph_update_post.append(_ct_move_bones)
 
 
 def unregister_ct():
@@ -2316,4 +2397,5 @@ def unregister_ct():
         stop_solver(restore=True)
     except Exception as error:  # a reload must not leave a stray process
         print(f"Biomechanics CT: stop on unregister failed: {error}")
+    _remove_move_handler()
     unregister_ct_properties()

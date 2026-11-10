@@ -551,6 +551,12 @@ class BIOMECHANICS_PT_ct_rig_panel(bpy.types.Panel):
         predictor = box.row()
         predictor.enabled = not running
         predictor.prop(scene, "biomechanics_ct_pose_predictor")
+        move = box.row(align=True)
+        move.enabled = running
+        move.prop(scene, "biomechanics_ct_move_bones", toggle=True, icon="VIEW_PAN")
+        move.operator(ct_rig.BIOMECHANICS_OT_ct_release_bone.bl_idname, icon="X")
+        if running and scene.biomechanics_ct_move_bones:
+            _wrapped_labels(box, "Click a bone, press G or R, move it: the skeleton follows. Release Bone lets it settle back.", "INFO", context)
         test = box.column(align=True)
         test.enabled = running
         test.prop_search(scene, "biomechanics_ct_test_muscle", bpy.data.collections.get("muscles") or scene.collection, "objects", text="Muscle")

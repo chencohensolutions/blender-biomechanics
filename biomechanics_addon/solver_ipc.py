@@ -12,6 +12,7 @@ Layout (one block, little-endian):
     float64 activations[group_count]
     float64 poses[body_count, 7]       (position xyz, quaternion wxyz)
     float64 stats[STAT_SLOTS]
+    float64 target[7]                  (a grabbed bone's pose: body center xyz, quaternion wxyz)
 
 Poses use a sequence lock: the worker makes `pose_seq` odd while it writes and
 even when it is done; a reader retries while the sequence is odd or changed
@@ -39,6 +40,8 @@ H_SETTLED = 7
 H_HEARTBEAT = 8
 H_ERROR = 9
 H_READY = 10
+H_TARGET_BODY = 11  # body index the user is holding, or -1
+H_TARGET_SEQ = 12  # bumped whenever the target changes
 
 # commands
 RUN = 0
@@ -54,7 +57,7 @@ S_STRAIN_PERCENT = 3
 
 
 def block_size(body_count, group_count):
-    return 8 * (HEADER_SLOTS + group_count + body_count * 7 + STAT_SLOTS)
+    return 8 * (HEADER_SLOTS + group_count + body_count * 7 + STAT_SLOTS + 7)
 
 
 class SharedState:
@@ -83,7 +86,11 @@ class SharedState:
         self.poses = np.ndarray((self.body_count, 7), dtype=np.float64, buffer=buffer, offset=offset)
         offset += 8 * self.body_count * 7
         self.stats = np.ndarray((STAT_SLOTS,), dtype=np.float64, buffer=buffer, offset=offset)
+        offset += 8 * STAT_SLOTS
+        self.target = np.ndarray((7,), dtype=np.float64, buffer=buffer, offset=offset)
         if create:
+            self.target[:] = 0.0
+            self.header[H_TARGET_BODY] = -1
             self.activations[:] = 0.0
             self.poses[:] = 0.0
             self.stats[:] = 0.0
@@ -102,6 +109,13 @@ class SharedState:
     def set_command(self, command):
         self.header[H_COMMAND] = command
         self.header[H_INPUT_SEQ] += 1
+
+    def set_target(self, body, pose):
+        """Hold body `body` at `pose` (center xyz + quaternion wxyz); body -1 lets go."""
+        if body >= 0:
+            self.target[:] = pose
+        self.header[H_TARGET_BODY] = body
+        self.header[H_TARGET_SEQ] += 1
 
     def read_poses(self, last_seq=None, attempts=50):
         """Return (seq, poses copy) of the newest complete pose, or (last_seq, None) if unchanged."""
@@ -128,7 +142,7 @@ class SharedState:
 
     def close(self):
         # Drop the numpy views first; the buffer cannot close while they export it.
-        self.header = self.activations = self.poses = self.stats = None
+        self.header = self.activations = self.poses = self.stats = self.target = None
         self.memory.close()
         if self.owner:
             try:

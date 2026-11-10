@@ -593,6 +593,15 @@ joints, welds) is `ct_topology.py` (phase 3-4 work); this part builds the scene 
    It now keys on `session_uid`, and import, merge, and split clear it. Frozen as
    `ct_chain_package_fullbody_2`: same 77 bodies, 91 pairs (+3 right forearm), 439 muscle
    strings in 144 groups.
+10. **Move Bones** (CT Spine Rig panel, needs the solver running): a bone the user moves with G or R
+    (detected in a depsgraph handler as a matrix different from the one the timer last wrote)
+    becomes the handle: Blender stops writing it and sends its pose through the shared block's
+    `target` slot (`solver_ipc.set_target`, header `H_TARGET_BODY` / `H_TARGET_SEQ`); the worker
+    replaces that body's soft hold with a stiff `PoseConstraint` (compliance 1e-4, step-capped, so a
+    bone dragged into another stops at it) and the rest of the skeleton follows. **Release Bone**
+    (or turning the toggle off) lets go. Test: femur turned 25 deg about the hip, the tibia followed
+    187 mm, settled in 248 solves. The worker's divergence guard is now a jump of more than 60 mm in
+    one solve (or 1.5 m from start), since bones moved by hand legitimately travel far.
 7. Worker settings: **Settle (mm)** (default 0.01) and **Max Solves** (400, then a still
    creeping pose is held and logged), passed as `--settle-mm` / `--max-solves`;
    `--contact-check` names the exact overlap pass used at settle with learned limits

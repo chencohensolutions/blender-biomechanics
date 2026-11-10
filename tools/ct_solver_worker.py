@@ -33,7 +33,11 @@ SETTLE_MM = 0.01  # maximum body movement per solve that counts as settled
 MAX_SETTLE_SOLVES = 400
 # A body this far from its start pose means the solve blew up, not that a muscle won:
 # the pose is restored and the worker waits for new input.
-RUNAWAY_MM = 150.0
+# Divergence shows as a jump, not a distance: a bone moved by hand or a long muscle pull can
+# legitimately travel far from the start pose, but no body moves this much in one solve
+# (the step caps allow a few mm per sweep) unless the solve blew up.
+RUNAWAY_STEP_MM = 60.0
+RUNAWAY_MM = 1500.0  # and nothing leaves the body's own neighbourhood
 IDLE_SLEEP = 0.002
 
 
@@ -126,6 +130,13 @@ def main():
           f"{len(solver.muscles)} muscle strings, {len(solver.collision_pairs)} pairs", flush=True)
 
     seen_input = -1
+    seen_target = 0
+    chain_solver = load_addon_module("chain_solver")
+    base_holds = list(solver.pose_constraints)
+    handle = None
+    # The grabbed bone is pulled to the user's pose by a stiff pose constraint (as the older Move
+    # Bones mode did); its steps are capped, so a target dragged into bone stops at the bone.
+    HANDLE_COMPLIANCE = 1e-4
     settle_count = 0
     settled = False
     last_parent_check = time.monotonic()
@@ -138,6 +149,26 @@ def main():
                 if not parent_alive(args.parent):
                     print("worker: Blender is gone, exiting", flush=True)
                     break
+            target_seq = int(state.header[ipc.H_TARGET_SEQ])
+            if target_seq != seen_target:
+                seen_target = target_seq
+                body = int(state.header[ipc.H_TARGET_BODY])
+                if body < 0:
+                    handle = None
+                    solver.pose_constraints = list(base_holds)
+                else:
+                    target = state.target.copy()
+                    if handle is None or handle.body is not solver.bodies[body]:
+                        handle = chain_solver.PoseConstraint(solver.bodies[body], target[:3], target[3:],
+                                                             position_compliance=HANDLE_COMPLIANCE, rotation_compliance=HANDLE_COMPLIANCE,
+                                                             max_position_step=chain_solver.PoseConstraint.DEFAULT_POSITION_STEP * solver.length_scale)
+                        # the user's bone replaces any soft hold on it
+                        solver.pose_constraints = [hold for hold in base_holds if hold.body is not handle.body] + [handle]
+                    else:
+                        handle.target_position = target[:3]
+                        handle.target_quaternion = target[3:]
+                settle_count = 0
+                settled = False
             input_seq = int(state.header[ipc.H_INPUT_SEQ])
             command = int(state.header[ipc.H_COMMAND])
             if command == ipc.QUIT:
@@ -169,16 +200,17 @@ def main():
             step()
             elapsed = (time.perf_counter() - started) * 1000.0
             after = poses_of(solver)
+            movement = float(np.linalg.norm(after[:, :3] - before[:, :3], axis=1).max()) * mm_per_unit
             runaway = float(np.linalg.norm(after[:, :3] - start[:, :3], axis=1).max()) * mm_per_unit
-            if not solver.is_finite() or runaway > RUNAWAY_MM:
-                print(f"worker: solver diverged (a body {runaway:.0f} mm from start); restoring the start pose", flush=True)
+            if not solver.is_finite() or runaway > RUNAWAY_MM or movement > RUNAWAY_STEP_MM:
+                print(f"worker: solver diverged (a body {movement:.0f} mm in one solve, {runaway:.0f} mm from start); "
+                      "restoring the start pose", flush=True)
                 restore(solver, start)
                 state.header[ipc.H_ERROR] += 1
                 state.write_poses(start)
                 settled = True
                 state.header[ipc.H_SETTLED] = 1
                 continue
-            movement = float(np.linalg.norm(after[:, :3] - before[:, :3], axis=1).max()) * mm_per_unit
             settle_count += 1
             settled = movement <= args.settle_mm or settle_count >= args.max_solves
             if settle_count >= args.max_solves and movement > args.settle_mm:
