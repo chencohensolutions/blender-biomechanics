@@ -79,8 +79,8 @@ DISC_BAND_MM = 2.0
 COLLISION_SAMPLES = 1200
 TICK = 1.0 / 60.0
 # Learned bundles must match the exported package (bodies, pairs, muscle groups): versioned with it.
-LIMITS_BUNDLE = "ct_joint_limits_fullbody_4"
-PREDICTOR_BUNDLE = "ct_pose_predictor_fullbody_4"
+LIMITS_BUNDLE = "ct_joint_limits_fullbody_6"
+PREDICTOR_BUNDLE = "ct_pose_predictor_fullbody_6"
 DISC_INTERVAL = 1.0 / 20.0
 LIGAMENT_COLOR = (0.1, 0.35, 1.0, 1.0)
 CARTILAGE_COLOR = (0.55, 0.8, 1.0, 1.0)
@@ -1367,7 +1367,7 @@ def _joint_samples(points, distances, units, count=COLLISION_SAMPLES):
 
 
 WELD_SPREAD_MM = 15.0
-PASSIVE_TONE_COMPLIANCE = 500.0
+PASSIVE_TONE_COMPLIANCE = 20000.0
 TRUNK = re.compile(r"^(vertebrae_|rib_|sternum$|sacrum$|hip_)")
 # Warm-started ligament forces without contact memory kept the full-body chain creeping
 # (bones 15 mm and ligaments 80 % past rest after 250 solves); without warm start the same
