@@ -1678,6 +1678,26 @@ def _deform_key(disc):
 
 
 def clear_disc_deformation():
+    """Return every disc to its rest shape by copying the Basis into the deform key.
+
+    The keys stay: removing shape keys while the solver's 60 Hz writer and the Move Bones
+    depsgraph handler are live frees IDs the depsgraph still holds, and Blender crashed on
+    the next rebuild (stop with reset, start, click). remove_disc_deformation deletes them.
+    """
+    for disc in collection_meshes(names.COLLECTION_DISCS).values():
+        keys = disc.data.shape_keys
+        if keys is None:
+            continue
+        key = keys.key_blocks.get(DEFORM_KEY)
+        if key is None:
+            continue
+        basis = np.empty(len(keys.reference_key.data) * 3, dtype=np.float32)
+        keys.reference_key.data.foreach_get("co", basis)
+        key.data.foreach_set("co", basis)
+        disc.data.update()
+
+
+def remove_disc_deformation():
     """Remove the deform shape keys the rig added (the Basis key too, when the rig created it)."""
     for disc in collection_meshes(names.COLLECTION_DISCS).values():
         keys = disc.data.shape_keys
