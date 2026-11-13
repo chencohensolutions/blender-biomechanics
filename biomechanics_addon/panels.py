@@ -463,9 +463,16 @@ class BIOMECHANICS_PT_ct_rig_panel(bpy.types.Panel):
         return ct_rig.is_ct_scene(context.scene) and play_lab.in_workspace(context, play_lab.LAB)
 
     def draw(self, context):
+        from . import play_lab
+
         layout = self.layout
         scene = context.scene
         running = ct_rig.solver_running()
+
+        if not play_lab.split_exists():
+            row = layout.row()
+            row.scale_y = 1.5
+            row.operator(play_lab.BIOMECHANICS_OT_setup_workspaces.bl_idname, icon="WORKSPACE")
 
         box = layout.box()
         box.label(text="Neutral pose", icon="ARMATURE_DATA")

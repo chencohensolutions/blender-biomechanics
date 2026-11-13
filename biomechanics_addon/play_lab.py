@@ -80,6 +80,7 @@ class _Watch:
     message = ""
     play_visible = False
     tick = 0
+    owned = None  # the SolverLink play_lab started; only that one is restarted
 
 
 def solver_state():
@@ -105,6 +106,7 @@ def _start(scene, reason):
         _Watch.message = f"Could not start the solver: {error}"
         _Watch.want = False
         return False
+    _Watch.owned = ct_rig.link()
     now = time.monotonic()
     _Watch.last_heartbeat = None
     _Watch.last_change = now
@@ -115,12 +117,13 @@ def _start(scene, reason):
     return True
 
 
+def _auto(scene):
+    return scene is not None and getattr(scene, "biomechanics_play_auto_restart", True)
+
+
 def ensure_running(scene):
+    """Ask for a running solver; the watchdog timer starts it on its next tick (never from draw)."""
     _Watch.want = True
-    if ct_rig.solver_running() or not ct_rig.is_ct_scene(scene):
-        return ct_rig.solver_running()
-    _Watch.message = ""
-    return _start(scene, "")
 
 
 def _restart(scene, why):
@@ -157,15 +160,28 @@ def _watchdog():
         entered = bool(play_windows) and not _Watch.play_visible
         _Watch.play_visible = bool(play_windows)
         scene = play_windows[0].scene if play_windows else bpy.context.scene
-        if entered and scene is not None:
-            ensure_running(scene)
-        if ct_rig.solver_running():
-            _check_heartbeat(now)
-            if _Watch.stalled and _Watch.play_visible and _Watch.want:
+        if entered and _auto(scene):
+            _Watch.want = True
+        current = ct_rig.link()
+        mine = current is not None and current is _Watch.owned
+        if current is not None:
+            if mine:
+                _check_heartbeat(now)
+            else:
+                _Watch.stalled = False  # started elsewhere (Lab button, another tool): watch, never touch
+                _Watch.want = False  # and if it stops later, leave it stopped
+            if mine and _Watch.stalled and _Watch.play_visible and _Watch.want and _auto(scene):
                 _restart(scene, "stalled (no heartbeat for 3 s)")
         elif _Watch.play_visible and _Watch.want and scene is not None and ct_rig.is_ct_scene(scene):
             ended = ct_rig.last_exit()
-            _restart(scene, "stopped" if ended is None else f"exited ({ended['text']})")
+            if _Watch.owned is None:
+                _start(scene, "")  # first start from Play
+            elif ended is not None and _auto(scene):
+                _restart(scene, f"exited ({ended['text']})")  # play_lab's own worker crashed
+            else:
+                # stopped on purpose (Stop button, another tool) or auto-restart off: leave it stopped
+                _Watch.owned = None
+                _Watch.want = False
         _Watch.tick += 1
         for window in play_windows + (_windows_in(LAB) if _Watch.tick % 2 == 0 else []):
             for area in window.screen.areas:
@@ -286,7 +302,7 @@ class BIOMECHANICS_OT_setup_workspaces(bpy.types.Operator):
     """Make the Play and Lab workspaces, each a copy of the current layout"""
 
     bl_idname = "biomechanics.setup_workspaces"
-    bl_label = "Setup Workspaces"
+    bl_label = "Set Up Play / Lab Workspaces"
 
     def execute(self, context):
         if context.window is None:
@@ -304,7 +320,17 @@ class BIOMECHANICS_OT_setup_workspaces(bpy.types.Operator):
                 return {"CANCELLED"}
             new[0].name = name
             made.append(name)
-        context.window.workspace = bpy.data.workspaces[PLAY]
+        window = context.window
+
+        def switch():  # switch on a later tick, not inside the duplicate's own update
+            try:
+                if PLAY in bpy.data.workspaces:
+                    window.workspace = bpy.data.workspaces[PLAY]
+            except (ReferenceError, RuntimeError):
+                pass
+            return None
+
+        bpy.app.timers.register(switch, first_interval=0.2)
         self.report({"INFO"}, f"Made {', '.join(made)}" if made else "Play and Lab already exist; switched to Play")
         return {"FINISHED"}
 
@@ -410,6 +436,7 @@ class BIOMECHANICS_PT_play_panel(bpy.types.Panel):
             box.label(text=ct_rig.last_exit()["text"], icon="ERROR")
         if _Watch.message:
             box.label(text=_Watch.message, icon="INFO")
+        box.prop(scene, "biomechanics_play_auto_restart")
 
         row = layout.row(align=True)
         row.scale_y = 2.2
@@ -510,8 +537,39 @@ CLASSES = (
 )
 
 
+_HANDLES_KEY = "biomechanics_play_lab_handles"
+
+
+def _window_menu(self, _context):
+    """Window menu entry (F3 searches menu entries, so this also makes it findable there)."""
+    self.layout.separator()
+    self.layout.operator(BIOMECHANICS_OT_setup_workspaces.bl_idname, icon="WORKSPACE")
+
+
+def _remove_stale_handles():
+    """A reload that skipped unregister leaves the old module's timer and draw handler behind."""
+    stale = bpy.app.driver_namespace.pop(_HANDLES_KEY, None)
+    if not stale:
+        return
+    timer, draw, menu = stale
+    try:
+        bpy.types.TOPBAR_MT_window.remove(menu)
+    except Exception:
+        pass
+    try:
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
+    except Exception:
+        pass
+    try:
+        bpy.types.SpaceView3D.draw_handler_remove(draw, "WINDOW")
+    except Exception:
+        pass
+
+
 def register():
     global _draw_handle
+    _remove_stale_handles()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.biomechanics_play_mode = bpy.props.EnumProperty(
@@ -524,9 +582,16 @@ def register():
         default="VIEW",
         update=_apply_mode,
     )
+    bpy.types.Scene.biomechanics_play_auto_restart = bpy.props.BoolProperty(
+        name="Auto-restart",
+        description="Restart the solver Play started when it stalls or crashes (at most 3 times a minute)",
+        default=True,
+    )
     _draw_handle = bpy.types.SpaceView3D.draw_handler_add(_draw_hint_bar, (), "WINDOW", "POST_PIXEL")
     if not bpy.app.timers.is_registered(_watchdog):
         bpy.app.timers.register(_watchdog, first_interval=WATCHDOG_SECONDS, persistent=True)
+    bpy.types.TOPBAR_MT_window.append(_window_menu)
+    bpy.app.driver_namespace[_HANDLES_KEY] = (_watchdog, _draw_handle, _window_menu)
 
 
 def unregister():
@@ -536,9 +601,16 @@ def unregister():
     if _draw_handle is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_draw_handle, "WINDOW")
         _draw_handle = None
+    bpy.app.driver_namespace.pop(_HANDLES_KEY, None)
+    try:
+        bpy.types.TOPBAR_MT_window.remove(_window_menu)
+    except Exception:
+        pass
     _Watch.want = False
+    _Watch.owned = None
     _Watch.play_visible = False
-    if hasattr(bpy.types.Scene, "biomechanics_play_mode"):
-        del bpy.types.Scene.biomechanics_play_mode
+    for name in ("biomechanics_play_mode", "biomechanics_play_auto_restart"):
+        if hasattr(bpy.types.Scene, name):
+            delattr(bpy.types.Scene, name)
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
