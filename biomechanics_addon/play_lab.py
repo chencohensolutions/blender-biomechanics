@@ -36,7 +36,7 @@ TRAINING_READ_SECONDS = 2.0
 LIVE_FILE = "training_live.json"
 
 MODE_HINTS = {
-    "POSE": "POSE   click a bone, G move, R rotate: the skeleton follows   |   Release Bone lets it settle",
+    "POSE": "POSE   click a bone  |  G move  |  R rotate (vertebrae turn about their disc)  |  click to confirm, Esc/RMB cancel  |  Release Bone lets it settle",
     "CONTRACT": "CONTRACT   hold LMB on a muscle to contract   |   hold RMB to relax, quick RMB releases",
     "VIEW": "VIEW   MMB orbit   |   Shift+MMB pan   |   wheel zoom",
 }
