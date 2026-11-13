@@ -37,13 +37,32 @@ T['skull']=target('skull',np.vstack([V['skull'],V['mandible']]))
 old=dict(np.load(f'{S}/body_targets.npz'))
 for k in old:
     if k.startswith(('femur','tibia','foot')): T[k]=old[k]
-if MODE=='standing':
-    st=dict(np.load(f'{S}/atlas_targets_standing.npz'))
+if MODE in ('standing','curves'):
+    st=dict(np.load(f'{S}/atlas_targets_'+MODE+'.npz'))
     # sagittal standing curve on top: add each level's standing sagittal rotation about its own pivot
     # (computed in the scan frame, applied before the side alignment)
-    for k,v in st.items():
-        if k in T: T[k]=T[k]@v
-    T['skull']=T['skull']@st['vertebrae_C1']   # the head rides on C1's standing change
+    if MODE=='curves':
+        # sagittal chain built on the ALIGNED spine: each level turns about its own pivot as the
+        # alignment placed it, so neighbours stay joined
+        import json
+        ang=json.load(open(f'{S}/curve_angles.json'))
+        cp_=load_addon_module('chain_package') if 'load_addon_module' in dir() else None
+        sys.path.insert(0,'tools')
+        from _addon_import import load_addon_module
+        cp=load_addon_module('chain_package'); rc=load_addon_module('rotation_center')
+        meta,arr=cp.load_package('biomechanics_cache/ct_chain_package_fullbody_6'); piv=rc.centers_from_package(meta,arr)
+        A={k:P@T[k] for k in T}            # aligned world transforms (scan -> aligned)
+        chain=['sacrum']+list(reversed(L)); W={'sacrum':np.eye(4)}
+        for lower,upper in zip(chain[:-1],chain[1:]):
+            name='vertebrae_'+upper; p=A[name][:3,:3]@piv[name]+A[name][:3,3]
+            dR=Ro.from_rotvec([ang.get(upper,0.0),0,0]).as_matrix(); M=np.eye(4); M[:3,:3]=dR; M[:3,3]=p-dR@p
+            W[upper]=W[lower]@M
+        for lv in L: T['vertebrae_'+lv]=Pinv@W[lv]@A['vertebrae_'+lv]
+        T['skull']=Pinv@W['C1']@A['skull']
+    else:
+        for k,v in st.items():
+            if k in T: T[k]=T[k]@v
+        T['skull']=T['skull']@st['vertebrae_C1']   # the head rides on C1's standing change
     # the atlas's forward pelvic tilt (sagittal part of the whole-pelvis fit), about the pelvis center
     q=Ro.from_matrix(np.load(f'{S}/pelvis_R.npy')).as_quat(); tw=np.array([q[0],0,0,q[3]]); tw/=np.linalg.norm(tw)
     Rt=Ro.from_quat(tw).as_matrix()
