@@ -19,10 +19,15 @@ def atlas_part(name,side):
 ct_pelvis=np.vstack([sub(V['sacrum']),sub(V['hip_left']),sub(V['hip_right'])])
 at_pelvis=np.vstack([sub(atlas('Sacrum'),8000),sub(atlas('Hip bone.l'),8000),sub(atlas('Hip bone.r'),8000)])
 Rp,tp,rms,_=icp(ct_pelvis,at_pelvis)
-q=Ro.from_matrix(Rp).as_quat(); tw=np.array([q[0],0,0,q[3]]); tw/=np.linalg.norm(tw); Rp=(Ro.from_quat(q)*Ro.from_quat(tw).inv()).as_matrix()  # keep the sagittal tilt
+Rfull=Rp.copy(); np.save(f'{S}/pelvis_R.npy',Rfull)
+q=Ro.from_matrix(Rp).as_quat(); tw=np.array([q[0],0,0,q[3]]); tw/=np.linalg.norm(tw)
+if len(sys.argv)>2 and sys.argv[2]=='standing':
+    Rp=Ro.from_quat(tw).as_matrix()   # standing: the atlas's forward/back pelvic tilt only, scan keeps its sideways tilt
+else:
+    Rp=(Ro.from_quat(q)*Ro.from_quat(tw).inv()).as_matrix()  # neutral: sideways + turn, scan keeps its sagittal tilt
 c=ct_pelvis.mean(0); P=np.eye(4); P[:3,:3]=Rp; P[:3,3]=c-Rp@c
 print('pelvis (sideways+turn only)', np.round(np.degrees(euler(Rp)),1)); print('pelvis ICP rms %.1f mm, rotation %.1f deg'%(rms,angle(Rp)), 'euler xyz', np.round(np.degrees(euler(Rp)),1))
-rot={'pelvis':Rp}
+rot={'pelvis':Rfull}
 T={}  # targets in the scan frame BEFORE the pelvis rotation (applied to everything afterwards)
 for side in ('left','right'):
     for part in ('femur','tibia','foot'):
@@ -36,6 +41,6 @@ for side in ('left','right'):
         Rt=np.eye(4); Rt[:3,:3]=dR; Rt[:3,3]=cpt-dR@cpt
         Tprev=Tprev@Rt; T[upper]=Tprev.copy()
         print(f'   {upper}: relative change {angle(dR):.1f} deg  euler {np.round(np.degrees(euler(dR)),1)}  pivot->centroid moves {np.linalg.norm(Tprev[:3,:3]@V[upper].mean(0)+Tprev[:3,3]-V[upper].mean(0))*1000:.0f} mm')
-sp=dict(np.load(f'{S}/atlas_targets_coronal.npz'))
+sp=dict(np.load(f'{S}/atlas_targets_'+(sys.argv[2] if len(sys.argv)>2 else 'coronal')+'.npz'))
 T.update(sp)
-np.savez(f'{S}/body_targets.npz', P=P, **T)
+np.savez(f'{S}/body_targets_'+(sys.argv[2] if len(sys.argv)>2 else 'coronal')+'.npz', P=P, **T)

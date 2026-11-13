@@ -33,11 +33,25 @@ for lv in L+['sacrum']:
     R,t,rms,sc=icp(V[lv],a)
     ang=np.degrees(np.arccos(np.clip((np.trace(R)-1)/2,-1,1)))
     rot[lv]=R; print(f'{lv:6s} ICP rms {rms:4.1f} mm  rot {ang:5.1f} deg  atlas size x{1/sc:.2f}',flush=True)
+if MODE=='standing':
+    rot['sacrum']=np.load(f'{S}/pelvis_R.npy')
 # pivots from the package (neutral)
 cp=load_addon_module('chain_package'); rc=load_addon_module('rotation_center')
 meta,arr=cp.load_package('biomechanics_cache/ct_chain_package_fullbody_6')
 piv=rc.centers_from_package(meta,arr)
 chain=['sacrum']+list(reversed(L))  # bottom-up
+SMOOTH={}
+if MODE=='standing':
+    from scipy.spatial.transform import Rotation as Ro
+    ang=[]
+    for lower,upper in zip(chain[:-1],chain[1:]):
+        q=Ro.from_matrix(rot[lower].T@rot[upper]).as_quat(); ang.append(2*np.arctan2(q[0],q[3]))
+    ang=np.array(ang)
+    # per-level fits are noisy (2-3 deg) and C6 is a partial mesh: smooth over 5 levels (sum kept
+    # per region) so the curve, not the noise, is copied
+    k=np.ones(5)/5; sm=np.convolve(np.pad(ang,2,mode='edge'),k,mode='valid'); sm*=ang.sum()/sm.sum() if abs(sm.sum())>1e-9 else 1
+    for (lower,upper),a in zip(zip(chain[:-1],chain[1:]),sm): SMOOTH[upper]=a
+    print('sagittal per level deg', np.round(np.degrees(ang),1)); print('smoothed', np.round(np.degrees(sm),1))
 T={'sacrum':np.eye(4)}
 for lower,upper in zip(chain[:-1],chain[1:]):
     dR=rot[lower].T@rot[upper]            # atlas-vs-CT rotation of upper relative to lower
@@ -47,6 +61,11 @@ for lower,upper in zip(chain[:-1],chain[1:]):
         q=Ro.from_matrix(dR).as_quat()  # x,y,z,w
         tw=np.array([q[0],0,0,q[3]]); tw/=np.linalg.norm(tw)
         dR=(Ro.from_quat(q)*Ro.from_quat(tw).inv()).as_matrix()
+    elif MODE=='standing':
+        # keep only the flexion/extension (twist about x) from the atlas; the scan keeps its own
+        # side bend and axial turn at every level
+        from scipy.spatial.transform import Rotation as Ro
+        dR=Ro.from_rotvec([SMOOTH[upper],0,0]).as_matrix()
     c=piv['vertebrae_'+upper]
     Rot=np.eye(4); Rot[:3,:3]=dR; Rot[:3,3]=c-dR@c
     T[upper]=T[lower]@Rot
