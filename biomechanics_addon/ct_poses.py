@@ -62,6 +62,42 @@ def _matrix(obj, name):
     return Matrix([values[0:4], values[4:8], values[8:12], values[12:16]])
 
 
+def _neutral(obj):
+    from . import ct_rig
+
+    return Matrix(ct_rig.neutral_matrix(obj).tolist())
+
+
+def carry_passengers(scene):
+    """Bring the discs and costal cartilage along with the bones they sit on.
+
+    A disc takes the average motion of the two vertebrae it joins; a cartilage follows its leader
+    rigidly (as the solver's 60 Hz writer does). The disc deform keys go back to rest.
+    """
+    from . import ct_rig
+
+    def delta(obj):
+        return obj.matrix_world @ _neutral(obj).inverted()
+
+    for disc in ct_rig.collection_meshes(ct_rig.names.COLLECTION_DISCS).values():
+        parts = disc.name.split("_")
+        if len(parts) != 3:
+            continue
+        upper = bpy.data.objects.get("vertebrae_" + parts[1])
+        lower = bpy.data.objects.get("vertebrae_" + parts[2]) or (bpy.data.objects.get("sacrum") if parts[2] == "S1" else None)
+        if upper is None or lower is None:
+            continue
+        a, b = delta(upper), delta(lower)
+        location = a.to_translation().lerp(b.to_translation(), 0.5)
+        rotation = a.to_quaternion().slerp(b.to_quaternion(), 0.5)
+        disc.matrix_world = (Matrix.Translation(location) @ rotation.to_matrix().to_4x4()) @ _neutral(disc)
+    for follower, leader in ct_rig.rig_plan(scene)["followers"].items():
+        follower_obj, leader_obj = bpy.data.objects.get(follower), bpy.data.objects.get(leader)
+        if follower_obj is not None and leader_obj is not None:
+            follower_obj.matrix_world = delta(leader_obj) @ _neutral(follower_obj)
+    ct_rig.clear_disc_deformation()
+
+
 def load_pose(scene, name):
     _stop_solver()
     count = 0
@@ -70,6 +106,7 @@ def load_pose(scene, name):
         if matrix is not None:
             obj.matrix_world = matrix
             count += 1
+    carry_passengers(scene)
     return count
 
 
@@ -90,6 +127,7 @@ def blend_poses(scene, first, second, factor):
         location = a.to_translation().lerp(b.to_translation(), factor)
         rotation = a.to_quaternion().slerp(b.to_quaternion(), factor)
         obj.matrix_world = Matrix.Translation(location) @ rotation.to_matrix().to_4x4()
+    carry_passengers(scene)
 
 
 # ---------------------------------------------------------------- operators and properties
