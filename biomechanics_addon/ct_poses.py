@@ -96,6 +96,9 @@ def carry_passengers(scene):
         if follower_obj is not None and leader_obj is not None:
             follower_obj.matrix_world = delta(leader_obj) @ _neutral(follower_obj)
     ct_rig.clear_disc_deformation()
+    from . import ct_strain_view
+
+    ct_strain_view.refresh(scene)
 
 
 def load_pose(scene, name):
@@ -213,6 +216,9 @@ def draw_poses(layout, context):
         row.prop(scene, "biomechanics_pose_a", text="")
         row.prop(scene, "biomechanics_pose_b", text="")
         compare.prop(scene, "biomechanics_pose_blend", slider=True)
+    from . import ct_strain_view
+
+    ct_strain_view.draw(box, scene)
 
 
 CLASSES = (BIOMECHANICS_OT_save_pose, BIOMECHANICS_OT_load_pose, BIOMECHANICS_OT_delete_pose)
@@ -220,6 +226,9 @@ PROPERTIES = ("biomechanics_pose_name", "biomechanics_pose_a", "biomechanics_pos
 
 
 def register():
+    from . import ct_strain_view
+
+    ct_strain_view.register()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     scene = bpy.types.Scene
@@ -233,6 +242,9 @@ def register():
 
 
 def unregister():
+    from . import ct_strain_view
+
+    ct_strain_view.unregister()
     for name in PROPERTIES:
         if hasattr(bpy.types.Scene, name):
             delattr(bpy.types.Scene, name)
