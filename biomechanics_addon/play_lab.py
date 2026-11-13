@@ -486,6 +486,34 @@ class BIOMECHANICS_PT_lab_training_panel(bpy.types.Panel):
 _draw_handle = None
 
 
+MAX_HELD_SHOWN = 3
+
+
+def _short(name):
+    return name.replace("_left", " L").replace("_right", " R").replace("_", " ")
+
+
+def contract_lines():
+    """Hover and held-muscle lines for Contract mode. Reads ct_contract's cached state only
+    (hovered_muscle / held_activations); never picks, which costs ~40 ms."""
+    try:
+        from . import ct_contract
+
+        hovered = ct_contract.hovered_muscle()
+        held = ct_contract.held_activations()
+    except Exception:
+        return []
+    lines = []
+    active = sorted(((value, muscle) for muscle, value in held.items() if value > 0.0), reverse=True)
+    if active:
+        shown = ", ".join(f"{_short(muscle)} {value:.2f}" for value, muscle in active[:MAX_HELD_SHOWN])
+        extra = len(active) - MAX_HELD_SHOWN
+        lines.append("Held: " + shown + (f"  +{extra} more" if extra > 0 else ""))
+    if hovered:
+        lines.append(f"Hover: {_short(hovered)}   hold LMB to contract  |  hold RMB to relax, quick RMB releases")
+    return lines
+
+
 def _draw_hint_bar():
     context = bpy.context
     workspace = getattr(context, "workspace", None)
@@ -498,7 +526,11 @@ def _draw_hint_bar():
     if region is None:
         return
     scale = context.preferences.system.ui_scale
-    height = int(28 * scale)
+    lines = [MODE_HINTS.get(scene.biomechanics_play_mode, "")]
+    if scene.biomechanics_play_mode == "CONTRACT":
+        lines += contract_lines()[::-1]  # drawn bottom-up: mode line, then Hover, then Held on top
+    line_height = int(20 * scale)
+    height = int(8 * scale) + line_height * len(lines)
     shader = gpu.shader.from_builtin("UNIFORM_COLOR")
     batch = batch_for_shader(shader, "TRI_FAN", {"pos": ((0, 0), (region.width, 0), (region.width, height), (0, height))})
     gpu.state.blend_set("ALPHA")
@@ -510,9 +542,15 @@ def _draw_hint_bar():
     font = 0
     blf.size(font, 13 * scale)
     y = int(9 * scale)
-    blf.color(font, 1.0, 1.0, 1.0, 1.0)
-    blf.position(font, int(12 * scale), y, 0)
-    blf.draw(font, MODE_HINTS.get(scene.biomechanics_play_mode, ""))
+    for index, line in enumerate(lines):
+        if index == 0:
+            blf.color(font, 1.0, 1.0, 1.0, 1.0)
+        elif line.startswith("Hover"):
+            blf.color(font, 1.0, 0.65, 0.2, 1.0)  # orange, like the hover highlight
+        else:
+            blf.color(font, 1.0, 0.45, 0.4, 1.0)  # red, like held strings
+        blf.position(font, int(12 * scale), y + index * line_height, 0)
+        blf.draw(font, line)
 
     state = solver_state()
     text, _icon = STATE_LOOK[state]
