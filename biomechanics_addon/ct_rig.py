@@ -35,7 +35,7 @@ from pathlib import Path
 
 import bpy  # pyright: ignore[reportMissingImports]
 import numpy as np
-from mathutils import Matrix  # pyright: ignore[reportMissingImports]
+from mathutils import Matrix, Vector  # pyright: ignore[reportMissingImports]
 
 from . import ct_geometry as geometry
 from . import ct_names as names
@@ -2009,11 +2009,48 @@ def _moved_by_user(link_, obj):
     return any(abs(current[row][col] - written[row][col]) > 1e-6 for row in range(4) for col in range(4))
 
 
+_pivot_state = {"active": None, "previous": None}
+
+
+def _disc_below(vertebra):
+    """The disc under a vertebra (named disc_<this>_<next>), or None."""
+    short = vertebra.removeprefix("vertebrae_")
+    for disc in collection_meshes(names.COLLECTION_DISCS).values():
+        parts = disc.name.split("_")
+        if len(parts) == 3 and parts[1] == short:
+            return disc
+    return None
+
+
+def _pivot_on_disc(scene):
+    """With Move Bones on, a selected vertebra rotates (R) about the center of the disc below it:
+    the 3D cursor jumps to that disc and the pivot is set to the cursor; other bones get the
+    pivot the user had before."""
+    active = bpy.context.view_layer.objects.active if bpy.context.view_layer else None
+    name = active.name if active is not None else None
+    if name == _pivot_state["active"]:
+        return
+    _pivot_state["active"] = name
+    tools = scene.tool_settings
+    disc = _disc_below(name) if name and name.startswith("vertebrae_") else None
+    if disc is not None:
+        # the disc's shape key follows the two vertebrae, so its box center is where it is now
+        evaluated = disc.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        scene.cursor.location = disc.matrix_world @ (sum((Vector(corner) for corner in evaluated.bound_box), Vector()) / 8)
+        if tools.transform_pivot_point != "CURSOR":
+            _pivot_state["previous"] = tools.transform_pivot_point
+            tools.transform_pivot_point = "CURSOR"
+    elif _pivot_state["previous"] is not None:
+        tools.transform_pivot_point = _pivot_state["previous"]
+        _pivot_state["previous"] = None
+
+
 @bpy.app.handlers.persistent
 def _ct_move_bones(scene, depsgraph):
     """Move Bones: a bone the user moves (G / R) becomes the solver's handle at its new pose."""
     if _link is None or not getattr(scene, "biomechanics_ct_move_bones", False):
         return
+    _pivot_on_disc(scene)
     order = set(_link.order) - _link.fixed
     for update in depsgraph.updates:
         obj = getattr(update.id, "original", update.id)
@@ -2028,6 +2065,10 @@ def _ct_move_bones(scene, depsgraph):
 def _update_move_bones(scene, _context):
     if _link is not None and not scene.biomechanics_ct_move_bones and _link.handle is not None:
         _link.release()
+    if not scene.biomechanics_ct_move_bones and _pivot_state["previous"] is not None:
+        scene.tool_settings.transform_pivot_point = _pivot_state["previous"]
+        _pivot_state["previous"] = None
+    _pivot_state["active"] = None
 
 
 def start_solver(scene):
