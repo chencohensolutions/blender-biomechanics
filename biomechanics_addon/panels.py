@@ -448,16 +448,19 @@ class BIOMECHANICS_PT_chain_panel(bpy.types.Panel):
 
 
 class BIOMECHANICS_PT_ct_rig_panel(bpy.types.Panel):
+    """CT rig tuning, holds, fields, stats and export: the Lab workspace's sidebar tab."""
+
     bl_label = "CT Spine Rig"
     bl_idname = "BIOMECHANICS_PT_ct_rig_panel"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
-    bl_category = "Biomechanics"
-    bl_parent_id = BIOMECHANICS_PT_main_panel.bl_idname
+    bl_category = "Lab"
 
     @classmethod
     def poll(cls, context):
-        return ct_rig.is_ct_scene(context.scene)
+        from . import play_lab
+
+        return ct_rig.is_ct_scene(context.scene) and play_lab.in_workspace(context, play_lab.LAB)
 
     def draw(self, context):
         layout = self.layout

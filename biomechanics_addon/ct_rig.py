@@ -2387,12 +2387,21 @@ def _remove_move_handler():
 
 
 def register_ct():
+    from . import play_lab
+
     register_ct_properties()
     _remove_move_handler()
     bpy.app.handlers.depsgraph_update_post.append(_ct_move_bones)
+    play_lab.register()
 
 
 def unregister_ct():
+    from . import play_lab
+
+    try:
+        play_lab.unregister()
+    except Exception as error:
+        print(f"Biomechanics CT: Play/Lab unregister failed: {error}")
     try:
         stop_solver(restore=True)
     except Exception as error:  # a reload must not leave a stray process
