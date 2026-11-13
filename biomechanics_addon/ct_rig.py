@@ -1724,6 +1724,23 @@ def solver_python(scene):
     return sys.executable
 
 
+def _free_rotation_pivots(meta, arrays):
+    """{vertebra: its free rotation center in the object's local frame} for the R pivot."""
+    from . import rotation_center
+
+    try:
+        world = rotation_center.centers_from_package(meta, arrays)
+    except Exception as error:  # the pivot is a convenience; never block the solver on it
+        print(f"Biomechanics CT: rotation centers not computed ({error})")
+        return {}
+    pivots = {}
+    for name, point in world.items():
+        obj = bpy.data.objects.get(name)
+        if obj is not None:
+            pivots[name] = obj.matrix_world.inverted() @ Vector(point.tolist())
+    return pivots
+
+
 class SolverLink:
     """Blender's side of a running solver process: shared block, objects to write, deformers."""
 
@@ -1733,6 +1750,7 @@ class SolverLink:
         self.order = self.meta["bodies"]
         self.fixed = set(np.array(self.order)[arrays["body_fixed"]].tolist())
         self.centers = {name: arrays["body_center"][index] for index, name in enumerate(self.order)}
+        self.pivots = _free_rotation_pivots(self.meta, arrays)
         self.groups = [group for group, _side in self.meta["muscle_groups"]]
         self.state = SharedState(body_count=len(self.order), group_count=len(self.groups), create=True)
         self.state.poses[:, :3] = arrays["body_position"]
@@ -2012,31 +2030,20 @@ def _moved_by_user(link_, obj):
 _pivot_state = {"active": None, "previous": None}
 
 
-def _disc_below(vertebra):
-    """The disc under a vertebra (named disc_<this>_<next>), or None."""
-    short = vertebra.removeprefix("vertebrae_")
-    for disc in collection_meshes(names.COLLECTION_DISCS).values():
-        parts = disc.name.split("_")
-        if len(parts) == 3 and parts[1] == short:
-            return disc
-    return None
-
-
 def _pivot_on_disc(scene):
-    """With Move Bones on, a selected vertebra rotates (R) about the center of the disc below it:
-    the 3D cursor jumps to that disc and the pivot is set to the cursor; other bones get the
-    pivot the user had before."""
+    """With Move Bones on, a selected vertebra rotates (R) about its free rotation center (the
+    point where its disc springs and ligaments to the body below resist least): the 3D cursor
+    jumps there and the pivot is set to the cursor; other bones get the user's pivot back."""
     active = bpy.context.view_layer.objects.active if bpy.context.view_layer else None
     name = active.name if active is not None else None
     if name == _pivot_state["active"]:
         return
     _pivot_state["active"] = name
     tools = scene.tool_settings
-    disc = _disc_below(name) if name and name.startswith("vertebrae_") else None
-    if disc is not None:
-        # the disc's shape key follows the two vertebrae, so its box center is where it is now
-        evaluated = disc.evaluated_get(bpy.context.evaluated_depsgraph_get())
-        scene.cursor.location = disc.matrix_world @ (sum((Vector(corner) for corner in evaluated.bound_box), Vector()) / 8)
+    pivot = _link.pivots.get(name) if name else None
+    if pivot is not None:
+        # where the vertebra turns most freely on its disc and ligaments (rotation_center.py)
+        scene.cursor.location = active.matrix_world @ pivot
         if tools.transform_pivot_point != "CURSOR":
             _pivot_state["previous"] = tools.transform_pivot_point
             tools.transform_pivot_point = "CURSOR"
