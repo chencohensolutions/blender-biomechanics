@@ -441,6 +441,12 @@ class BIOMECHANICS_PT_play_panel(bpy.types.Panel):
         row = layout.row(align=True)
         row.scale_y = 2.2
         row.prop(scene, "biomechanics_play_mode", expand=True)
+        try:
+            from . import ct_poses
+
+            ct_poses.draw_poses(layout, context)  # draws its own "Poses" box
+        except Exception as error:
+            layout.label(text=f"Poses unavailable: {error}", icon="ERROR")
         row = layout.row()
         row.scale_y = 1.4
         row.operator(BIOMECHANICS_OT_play_reset_pose.bl_idname, icon="LOOP_BACK")
