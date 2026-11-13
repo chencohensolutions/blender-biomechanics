@@ -39,6 +39,21 @@ MAX_SETTLE_SOLVES = 400
 RUNAWAY_STEP_MM = 60.0
 RUNAWAY_MM = 1500.0  # and nothing leaves the body's own neighbourhood
 IDLE_SLEEP = 0.002
+# Momentum: after each solve every free body is pushed on by MOMENTUM times its last step.
+# The chain creeps toward equilibrium in a slow geometric mode (more iterations do not help);
+# heavy-ball extrapolation cuts the solves to settle by about 1 / (1 - MOMENTUM) (0.95: ~20x,
+# measured on the fullbody_6 muscles) and lands on the same equilibrium.
+MOMENTUM = 0.95
+
+
+def extrapolate(solver, previous, current, factor):
+    """Push every free body on by factor times its last step (quaternions renormalised)."""
+    pushed = current + factor * (current - previous)
+    pushed[:, 3:] /= np.linalg.norm(pushed[:, 3:], axis=1)[:, None]
+    for body, pose in zip(solver.bodies, pushed):
+        if not body.fixed:
+            body.position[:] = pose[:3]
+            body.quaternion[:] = pose[3:]
 
 
 def poses_of(solver):
@@ -86,6 +101,7 @@ def main():
     parser.add_argument("--contact-check", choices=("field",), default="field",
                         help="exact overlap measure at settle when learned limits replace contact (a proxy-mesh BVH pass can be added here)")
     parser.add_argument("--predictor", default=None, help="pose predictor .npz: on every activation change the predicted equilibrium is shown at once and warm-starts the solver")
+    parser.add_argument("--momentum", type=float, default=MOMENTUM, help="heavy-ball factor applied after each solve (0 = off)")
     parser.add_argument("--limits", default=None, help="joint-limit bundle directory: learned limits replace sampled contact")
     args = parser.parse_args()
 
@@ -139,6 +155,7 @@ def main():
     HANDLE_COMPLIANCE = 1e-4
     settle_count = 0
     settled = False
+    last_solved = None  # the previous solve's own result (before its push), for the momentum step
     last_parent_check = time.monotonic()
     try:
         while True:
@@ -169,6 +186,7 @@ def main():
                         handle.target_quaternion = target[3:]
                 settle_count = 0
                 settled = False
+                last_solved = None
             input_seq = int(state.header[ipc.H_INPUT_SEQ])
             command = int(state.header[ipc.H_COMMAND])
             if command == ipc.QUIT:
@@ -191,6 +209,7 @@ def main():
                         predictor = None
                 settle_count = 0
                 settled = False
+                last_solved = None
             if command == ipc.PAUSE or settled:
                 state.header[ipc.H_SETTLED] = int(settled)
                 time.sleep(IDLE_SLEEP)
@@ -212,6 +231,20 @@ def main():
                 state.header[ipc.H_SETTLED] = 1
                 continue
             settle_count += 1
+            if args.momentum > 0.0:
+                solved = after
+                previous = before if last_solved is None else last_solved
+                # Adaptive restart: when the solve pushes back against the momentum, the chain has
+                # overshot its equilibrium; drop the momentum instead of ringing around it.
+                if last_solved is not None and np.sum((solved[:, :3] - previous[:, :3]) * (solved[:, :3] - before[:, :3])) < 0.0:
+                    last_solved = None
+                else:
+                    extrapolate(solver, previous, solved, args.momentum)
+                    last_solved = solved
+                after = poses_of(solver)
+                # settle on the whole step (solve + push): the solve's own step shrinks to nothing
+                # while momentum still carries the chain
+                movement = float(np.linalg.norm(after[:, :3] - before[:, :3], axis=1).max()) * mm_per_unit
             settled = movement <= args.settle_mm or settle_count >= args.max_solves
             if settle_count >= args.max_solves and movement > args.settle_mm:
                 print(f"worker: still moving {movement:.3f} mm per solve after {settle_count} solves; holding", flush=True)
