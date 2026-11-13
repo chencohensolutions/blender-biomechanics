@@ -39,6 +39,7 @@ from mathutils import Matrix, Vector  # pyright: ignore[reportMissingImports]
 
 from . import ct_geometry as geometry
 from . import ct_names as names
+from . import ct_poses
 from .alignment import local_vertices
 from .bone_fields import _fingerprints, cache_directory, compute_field_from_geometry, mesh_fingerprint
 from .chain_package import save_package
@@ -2461,10 +2462,16 @@ def register_ct():
     _remove_move_handler()
     bpy.app.handlers.depsgraph_update_post.append(_ct_move_bones)
     play_lab.register()
+    ct_poses.register()
 
 
 def unregister_ct():
     from . import play_lab
+
+    try:
+        ct_poses.unregister()
+    except Exception as error:
+        print(f"Biomechanics CT: poses unregister failed: {error}")
 
     try:
         play_lab.unregister()

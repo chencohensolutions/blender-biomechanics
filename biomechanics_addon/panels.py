@@ -11,7 +11,7 @@ from .correspondence import (
 )
 from .distance_heatmap import BIOMECHANICS_OT_toggle_distance_heatmap, is_heatmap_active
 from .atlas_import import BIOMECHANICS_OT_import_atlas_ligaments, BIOMECHANICS_OT_import_atlas_muscles
-from . import ct_rig
+from . import ct_poses, ct_rig
 from .chain_interaction import (
     BIOMECHANICS_OT_export_chain_package,
     BIOMECHANICS_OT_precompute_chain_fields,
@@ -483,6 +483,8 @@ class BIOMECHANICS_PT_ct_rig_panel(bpy.types.Panel):
         if stored < total:
             row.operator(ct_rig.BIOMECHANICS_OT_ct_store_neutral.bl_idname, text="Store Missing")
         row.operator(ct_rig.BIOMECHANICS_OT_ct_reset_neutral.bl_idname, icon="LOOP_BACK")
+
+        ct_poses.draw_poses(layout, context)
 
         box = layout.box()
         box.label(text="Skeleton", icon="BONE_DATA")
