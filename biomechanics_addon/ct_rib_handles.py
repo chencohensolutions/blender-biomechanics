@@ -150,6 +150,28 @@ def _to_world(local, matrix):
     return local @ m[:3, :3].T + m[:3, 3]
 
 
+_planes = {}
+
+
+def _mirror_plane(scene, vertebra, fallback_point):
+    """(normal, point) in world of the vertebra's own left-right mirror plane, carried with it
+    (fitted on the scan by tools/ct/vertebra_mirror_planes.py); world x through the head if missing."""
+    import json
+    import os
+
+    path = ct_rig._cache_path(scene, "vertebra_mirror_planes.json")
+    if not _planes and os.path.exists(path):
+        with open(path) as handle:
+            _planes.update(json.load(handle))
+    plane = _planes.get(vertebra.name) if vertebra is not None else None
+    if plane is None:
+        return np.array([1.0, 0.0, 0.0]), np.asarray(fallback_point, dtype=np.float64)
+    m = np.array(vertebra.matrix_world, dtype=np.float64)
+    normal = rib_alignment.unit(m[:3, :3] @ np.asarray(plane["normal"]))
+    point = m[:3, :3] @ np.asarray(plane["point"]) + m[:3, 3]
+    return normal, point
+
+
 def partner_name(rib):
     m = RIB_RE.match(rib)
     return f"rib_{'right' if m.group(1) == 'left' else 'left'}_{m.group(2)}" if m else None
@@ -216,16 +238,21 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
         self.active_lines = _edge_lines(obj, scene)
         partner = bpy.data.objects.get(partner_name(obj.name) or "")
         self.partner_world = self.ghost_world = None
+        self.joint_offset = None
         if partner is not None:
             self.partner_world = _to_world(_edge_lines(partner, scene), partner.matrix_world)
             vert = bpy.data.objects.get((points or {}).get("vertebra") or "")
-            if vert is not None:
-                vlocal, _t = ct_rig.proxy_geometry(vert, scene)
-                mid = float(_to_world(np.asarray(vlocal, dtype=np.float64), vert.matrix_world)[:, 0].mean())
-            else:
-                mid = float(self.head[0])
-            ghost = self.partner_world.copy()
-            ghost[:, 0] = 2.0 * mid - ghost[:, 0]
+            normal, point = _mirror_plane(scene, vert, self.head)
+            ghost = self.partner_world - 2.0 * np.outer((self.partner_world - point) @ normal, normal)
+            # anchor the mirrored rib on this rib's own joint: its head goes where this head is
+            partner_points = joint_points(scene).get(partner.name)
+            if partner_points and partner_points["head"] is not None:
+                Dp = _delta(partner)
+                partner_head = Dp[:3, :3] @ partner_points["head"] + Dp[:3, 3]
+                ghost_head = partner_head - 2.0 * ((partner_head - point) @ normal) * normal
+                shift = self.head - ghost_head
+                self.joint_offset = float(np.linalg.norm(shift) * ct_rig._units(scene))
+                ghost = ghost + shift
             self.ghost_world = ghost
         args = (self, context)
         self._draw_view = bpy.types.SpaceView3D.draw_handler_add(_SwingOverlay.view, args, "WINDOW", "POST_VIEW")
@@ -391,7 +418,9 @@ class _SwingOverlay:
         blf.color(font, *(1.0, 0.35, 0.3, 1.0) if op.hit is not None else (1, 1, 1, 1))
         blf.position(font, (region.width - tw) / 2, y + height + 12 * k, 0)
         blf.draw(font, info)
-        legend = "orange: this rib    blue: the other side    yellow: the other side mirrored (target)"
+        legend = "orange: this rib    blue: the other side    yellow: the other side mirrored on this joint (target)"
+        if op.joint_offset is not None:
+            legend += f"    joints differ {op.joint_offset:.1f} mm"
         blf.size(font, 12 * k)
         tw, _th = blf.dimensions(font, legend)
         blf.color(font, 0.85, 0.85, 0.85, 1)
