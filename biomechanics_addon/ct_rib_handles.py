@@ -26,7 +26,10 @@ Draw Strings must have run. Nothing here changes the solver or the saved poses.
 import math
 import re
 
+import blf  # pyright: ignore[reportMissingImports]
 import bpy  # pyright: ignore[reportMissingImports]
+import gpu  # pyright: ignore[reportMissingImports]
+from gpu_extras.batch import batch_for_shader  # pyright: ignore[reportMissingImports]
 import numpy as np
 from bpy.app.handlers import persistent  # pyright: ignore[reportMissingImports]
 from mathutils import Matrix, Vector  # pyright: ignore[reportMissingImports]
@@ -125,6 +128,49 @@ class RibGuard:
         return None
 
 
+# ---------------------------------------------------------------- overlay (axis buttons, see-through ribs)
+
+MODES = (("FREE", "Free", "F"), ("HINGE", "Hinge", "H"), ("TWIST", "Twist", "T"), ("VIEW", "View", "V"), ("X", "X", "X"), ("Y", "Y", "Y"), ("Z", "Z", "Z"))
+COLOR_ACTIVE = (1.0, 0.55, 0.1, 0.9)  # the rib you turn
+COLOR_PARTNER = (0.2, 0.85, 1.0, 0.9)  # the same rib on the other side
+COLOR_GHOST = (1.0, 0.95, 0.2, 0.7)  # that rib mirrored onto your side: the target shape
+
+
+def _edge_lines(obj, scene, limit=24000):
+    """Local edge segment endpoints (2E,3) of the bone's proxy, thinned to about `limit` edges."""
+    vertices, triangles = ct_rig.proxy_geometry(obj, scene)
+    tri = np.asarray(triangles)
+    edges = np.unique(np.sort(np.vstack([tri[:, [0, 1]], tri[:, [1, 2]], tri[:, [2, 0]]]), axis=1), axis=0)
+    edges = edges[:: max(1, len(edges) // limit)]
+    return np.asarray(vertices, dtype=np.float64)[edges.ravel()]
+
+
+def _to_world(local, matrix):
+    m = np.array(matrix, dtype=np.float64)
+    return local @ m[:3, :3].T + m[:3, 3]
+
+
+def partner_name(rib):
+    m = RIB_RE.match(rib)
+    return f"rib_{'right' if m.group(1) == 'left' else 'left'}_{m.group(2)}" if m else None
+
+
+def _draw_lines(points, color):
+    shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+    batch = batch_for_shader(shader, "LINES", {"pos": [tuple(p) for p in points]})
+    shader.bind()
+    shader.uniform_float("color", color)
+    batch.draw(shader)
+
+
+def _draw_rect(x0, y0, x1, y1, color):
+    shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+    batch = batch_for_shader(shader, "TRIS", {"pos": [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]}, indices=[(0, 1, 2), (0, 2, 3)])
+    shader.bind()
+    shader.uniform_float("color", color)
+    batch.draw(shader)
+
+
 # ---------------------------------------------------------------- swing
 
 
@@ -163,9 +209,54 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
         self.mouse0 = (event.mouse_x, event.mouse_y)
         self.angle = 0.0
         self.free = np.eye(3)
+        self.buttons = []
+        # see-through ribs: the one you turn, its partner on the other side, and the partner
+        # mirrored across the body midline (the shape to match)
+        scene = context.scene
+        self.active_lines = _edge_lines(obj, scene)
+        partner = bpy.data.objects.get(partner_name(obj.name) or "")
+        self.partner_world = self.ghost_world = None
+        if partner is not None:
+            self.partner_world = _to_world(_edge_lines(partner, scene), partner.matrix_world)
+            vert = bpy.data.objects.get((points or {}).get("vertebra") or "")
+            if vert is not None:
+                vlocal, _t = ct_rig.proxy_geometry(vert, scene)
+                mid = float(_to_world(np.asarray(vlocal, dtype=np.float64), vert.matrix_world)[:, 0].mean())
+            else:
+                mid = float(self.head[0])
+            ghost = self.partner_world.copy()
+            ghost[:, 0] = 2.0 * mid - ghost[:, 0]
+            self.ghost_world = ghost
+        args = (self, context)
+        self._draw_view = bpy.types.SpaceView3D.draw_handler_add(_SwingOverlay.view, args, "WINDOW", "POST_VIEW")
+        self._draw_pixel = bpy.types.SpaceView3D.draw_handler_add(_SwingOverlay.pixel, args, "WINDOW", "POST_PIXEL")
         context.window_manager.modal_handler_add(self)
         self._status(context)
         return {"RUNNING_MODAL"}
+
+    def _finish(self, context):
+        for handle in (getattr(self, "_draw_view", None), getattr(self, "_draw_pixel", None)):
+            if handle is not None:
+                bpy.types.SpaceView3D.draw_handler_remove(handle, "WINDOW")
+        self._draw_view = self._draw_pixel = None
+        context.area.header_text_set(None)
+        context.area.tag_redraw()
+
+    def _button_at(self, event):
+        x, y = event.mouse_region_x, event.mouse_region_y
+        for (x0, y0, x1, y1), mode in self.buttons:
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return mode
+        return None
+
+    def _switch(self, context, event, mode):
+        self.mode = mode
+        if self.mode != "FREE":
+            self.free = np.eye(3)
+        self.angle = 0.0
+        self.mouse0 = (event.mouse_x, event.mouse_y)
+        self._set(context)
+        self._status(context)
 
     def _axis(self, context):
         if self.mode == "HINGE":
@@ -230,22 +321,83 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
                     self.angle = wanted
             self._status(context)
         elif event.type in {"F", "H", "T", "V", "X", "Y", "Z"} and event.value == "PRESS":
-            self.mode = {"F": "FREE", "H": "HINGE", "T": "TWIST", "V": "VIEW"}.get(event.type, event.type)
-            if self.mode != "FREE":
-                self.free = np.eye(3)
-            self.angle = 0.0
-            self.mouse0 = (event.mouse_x, event.mouse_y)
-            self._set(context)
-            self._status(context)
+            self._switch(context, event, {"F": "FREE", "H": "HINGE", "T": "TWIST", "V": "VIEW"}.get(event.type, event.type))
+        elif event.type == "LEFTMOUSE" and event.value == "PRESS" and self._button_at(event):
+            self._switch(context, event, self._button_at(event))  # a click on the axis bar picks the axis
         elif event.type in {"LEFTMOUSE", "RET", "NUMPAD_ENTER"} and event.value == "PRESS":
-            context.area.header_text_set(None)
+            self._finish(context)
             return {"FINISHED"}
         elif event.type in {"RIGHTMOUSE", "ESC"} and event.value == "PRESS":
             for o, m in zip(self.objects, self.start_all):
                 o.matrix_world = Matrix(m.tolist())
-            context.area.header_text_set(None)
+            self._finish(context)
             return {"CANCELLED"}
+        context.area.tag_redraw()
         return {"RUNNING_MODAL"}
+
+
+class _SwingOverlay:
+    @staticmethod
+    def view(op, context):
+        """See-through ribs, drawn on top of everything."""
+        try:
+            gpu.state.depth_test_set("NONE")
+            gpu.state.blend_set("ALPHA")
+            gpu.state.line_width_set(1.5)
+            if op.ghost_world is not None:
+                _draw_lines(op.ghost_world, COLOR_GHOST)
+            if op.partner_world is not None:
+                _draw_lines(op.partner_world, COLOR_PARTNER)
+            _draw_lines(_to_world(op.active_lines, op.objects[0].matrix_world), COLOR_ACTIVE)
+        finally:
+            gpu.state.line_width_set(1.0)
+            gpu.state.blend_set("NONE")
+            gpu.state.depth_test_set("LESS_EQUAL")
+
+    @staticmethod
+    def pixel(op, context):
+        """Floating axis bar at the bottom of the viewport; the active axis is lit. Click to pick."""
+        region = context.region
+        system = bpy.context.preferences.system
+        k = system.ui_scale * system.pixel_size  # retina screens draw at twice the pixels
+        width, height, gap = int(84 * k), int(30 * k), int(6 * k)
+        total = len(MODES) * width + (len(MODES) - 1) * gap
+        x = (region.width - total) // 2
+        y = int(60 * k)
+        gpu.state.blend_set("ALPHA")
+        op.buttons = []
+        font = 0
+        blf.size(font, 13 * k)
+        for mode, label, key in MODES:
+            active = op.mode == mode
+            _draw_rect(x, y, x + width, y + height, (0.95, 0.55, 0.1, 0.95) if active else (0.12, 0.12, 0.12, 0.8))
+            text = f"{label}  {key}" if label != key else label
+            tw, th = blf.dimensions(font, text)
+            blf.color(font, 1, 1, 1, 1)
+            blf.position(font, x + (width - tw) / 2, y + (height - th) / 2 + 2, 0)
+            blf.draw(font, text)
+            op.buttons.append(((x, y, x + width, y + height), mode))
+            x += width + gap
+        # angle and contact read-out above the bar
+        if op.mode == "FREE":
+            turned = math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(op.free) - 1) / 2))))
+            info = f"{op.objects[0].name}: turned {turned:.1f} deg (free)"
+        else:
+            info = f"{op.objects[0].name}: {math.degrees(op.angle):+.1f} deg about {op.mode.lower()}"
+        if op.hit is not None:
+            info += f"   BLOCKED by {op.hit[0]} ({op.hit[1]:.1f} mm)"
+        blf.size(font, 15 * k)
+        tw, _th = blf.dimensions(font, info)
+        blf.color(font, *(1.0, 0.35, 0.3, 1.0) if op.hit is not None else (1, 1, 1, 1))
+        blf.position(font, (region.width - tw) / 2, y + height + 12 * k, 0)
+        blf.draw(font, info)
+        legend = "orange: this rib    blue: the other side    yellow: the other side mirrored (target)"
+        blf.size(font, 12 * k)
+        tw, _th = blf.dimensions(font, legend)
+        blf.color(font, 0.85, 0.85, 0.85, 1)
+        blf.position(font, (region.width - tw) / 2, y - 22 * k, 0)
+        blf.draw(font, legend)
+        gpu.state.blend_set("NONE")
 
 
 # ---------------------------------------------------------------- re-seat
