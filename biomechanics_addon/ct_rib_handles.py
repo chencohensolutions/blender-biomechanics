@@ -134,6 +134,7 @@ MODES = (("FREE", "Free", "F"), ("HINGE", "Hinge", "H"), ("TWIST", "Twist", "T")
 COLOR_ACTIVE = (1.0, 0.55, 0.1, 0.9)  # the rib you turn
 COLOR_PARTNER = (0.2, 0.85, 1.0, 0.9)  # the same rib on the other side
 COLOR_GHOST = (1.0, 0.95, 0.2, 0.7)  # that rib mirrored onto your side: the target shape
+COLOR_SCAN = (0.85, 0.85, 0.85, 0.55)  # this rib as it sat on its vertebra in the scan
 
 
 def _edge_lines(obj, scene, limit=24000):
@@ -236,6 +237,16 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
         # mirrored across the body midline (the shape to match)
         scene = context.scene
         self.active_lines = _edge_lines(obj, scene)
+        # the scan as reference: this rib where it sat on its vertebra in the scan, carried by the vertebra now
+        self.scan_world = None
+        self.scan_head_gap = None
+        vert_obj = bpy.data.objects.get((points or {}).get("vertebra") or "")
+        if vert_obj is not None:
+            Dv = _delta(vert_obj)
+            neutral = np.asarray(ct_rig.neutral_matrix(obj), dtype=np.float64)
+            self.scan_world = _to_world(self.active_lines, Dv @ neutral)
+            scan_head = Dv[:3, :3] @ points["head"] + Dv[:3, 3]
+            self.scan_head_gap = float(np.linalg.norm(self.head - scan_head) * ct_rig._units(scene))
         partner = bpy.data.objects.get(partner_name(obj.name) or "")
         self.partner_world = self.ghost_world = None
         self.joint_offset = None
@@ -371,6 +382,8 @@ class _SwingOverlay:
             gpu.state.depth_test_set("NONE")
             gpu.state.blend_set("ALPHA")
             gpu.state.line_width_set(1.5)
+            if getattr(op, "scan_world", None) is not None:
+                _draw_lines(op.scan_world, COLOR_SCAN)
             if op.ghost_world is not None:
                 _draw_lines(op.ghost_world, COLOR_GHOST)
             if op.partner_world is not None:
@@ -418,9 +431,11 @@ class _SwingOverlay:
         blf.color(font, *(1.0, 0.35, 0.3, 1.0) if op.hit is not None else (1, 1, 1, 1))
         blf.position(font, (region.width - tw) / 2, y + height + 12 * k, 0)
         blf.draw(font, info)
-        legend = "orange: this rib    blue: the other side    yellow: the other side mirrored on this joint (target)"
+        legend = "orange: this rib    grey: as in the scan    blue: the other side    yellow: the other side mirrored on this joint"
         if op.joint_offset is not None:
             legend += f"    joints differ {op.joint_offset:.1f} mm"
+        if getattr(op, "scan_head_gap", None) is not None:
+            legend += f"    head {op.scan_head_gap:.1f} mm from its scan seat"
         blf.size(font, 12 * k)
         tw, _th = blf.dimensions(font, legend)
         blf.color(font, 0.85, 0.85, 0.85, 1)
