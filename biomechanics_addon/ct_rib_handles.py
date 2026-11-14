@@ -79,6 +79,52 @@ def is_rib(obj):
     return obj is not None and obj.type == "MESH" and RIB_RE.match(obj.name) is not None
 
 
+# ---------------------------------------------------------------- collision guard
+
+GUARD_POINTS = 700
+GUARD_SLACK_MM = 0.5  # how much deeper than at the start a rib may press into a neighbour
+
+
+class RibGuard:
+    """Fast overlap test for one rib against its neighbours (vertebrae, ribs above and below,
+    sternum, shoulder blade) with their precomputed distance fields. Overlap that is already
+    there when the rib is grabbed (the joint contacts) is allowed; anything deeper is not."""
+
+    def __init__(self, scene, rib):
+        m = RIB_RE.match(rib.name)
+        side, level = m.group(1), int(m.group(2))
+        names = [f"vertebrae_T{n}" for n in (level - 1, level, level + 1)]
+        names += [f"rib_{side}_{n}" for n in (level - 1, level + 1)] + ["sternum", f"scapula_{side}", f"clavicula_{side}"]
+        self.neighbours = []
+        for name in names:
+            obj = bpy.data.objects.get(name)
+            field = ct_rig.bone_field(obj, scene, compute=False) if obj is not None else None
+            if field is not None:
+                self.neighbours.append((obj, field))
+        vertices, _triangles = ct_rig.proxy_geometry(rib, scene)
+        step = max(1, len(vertices) // GUARD_POINTS)
+        self.points = np.asarray(vertices[::step], dtype=np.float64)
+        self.units = ct_rig._units(scene)
+        self.baseline = self.depths(np.array(rib.matrix_world, dtype=np.float64))
+
+    def depths(self, rib_matrix):
+        """{neighbour: deepest overlap in mm (0 = clear)} for the rib at this world matrix."""
+        world = self.points @ rib_matrix[:3, :3].T + rib_matrix[:3, 3]
+        out = {}
+        for obj, field in self.neighbours:
+            inv = np.linalg.inv(np.array(obj.matrix_world, dtype=np.float64))
+            local = world @ inv[:3, :3].T + inv[:3, 3]
+            out[obj.name] = max(0.0, -float(field.sample(local).min())) * self.units
+        return out
+
+    def blocked(self, rib_matrix):
+        """Name and depth of the neighbour this pose pushes into, or None."""
+        for name, depth in self.depths(rib_matrix).items():
+            if depth > self.baseline.get(name, 0.0) + GUARD_SLACK_MM:
+                return name, depth
+        return None
+
+
 # ---------------------------------------------------------------- swing
 
 
@@ -111,6 +157,8 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
         self.start = np.array(obj.matrix_world, dtype=np.float64)
         self.objects = [obj] + [c for c in (_cartilage_of(obj.name),) if c is not None]
         self.start_all = [np.array(o.matrix_world, dtype=np.float64) for o in self.objects]
+        self.guard = RibGuard(context.scene, obj) if context.scene.biomechanics_ribs_guard else None
+        self.hit = None
         self.mode = "FREE"
         self.mouse0 = (event.mouse_x, event.mouse_y)
         self.angle = 0.0
@@ -135,6 +183,8 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
             what = f"{turned:.1f} deg, free"
         else:
             what = f"{math.degrees(self.angle):+.1f} deg about {self.mode.lower()} axis"
+        if self.hit is not None:
+            what += f"  BLOCKED by {self.hit[0]} ({self.hit[1]:.1f} mm)"
         context.area.header_text_set(f"Swing {context.active_object.name}: {what}  |  F free  H hinge  T twist  V view  X Y Z  |  Shift fine  |  LMB/Enter keep  RMB/Esc back")
 
     def _view_axes(self, context):
@@ -143,13 +193,24 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
         up = np.array(rot @ Vector((0.0, 1.0, 0.0)), dtype=np.float64)
         return right, up
 
-    def _set(self, context):
-        R = self.free if self.mode == "FREE" else rib_alignment.rotation_about(self._axis(context), self.angle)
+    def _transform(self, context, R):
         T = np.eye(4)
         T[:3, :3] = R
         T[:3, 3] = self.head - R @ self.head
+        return T
+
+    def _set(self, context, R=None):
+        """Place the rib; with the guard on, a pose that pushes into a neighbour is refused."""
+        if R is None:
+            R = self.free if self.mode == "FREE" else rib_alignment.rotation_about(self._axis(context), self.angle)
+        T = self._transform(context, R)
+        if self.guard is not None:
+            self.hit = self.guard.blocked(T @ self.start_all[0])
+            if self.hit is not None:
+                return False
         for o, m in zip(self.objects, self.start_all):
             o.matrix_world = Matrix((T @ m).tolist())
+        return True
 
     def modal(self, context, event):
         if event.type == "MOUSEMOVE":
@@ -161,10 +222,12 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
                 dy = (event.mouse_y - event.mouse_prev_y) * scale
                 right, up = self._view_axes(context)
                 step = rib_alignment.rotation_about(up, dx) @ rib_alignment.rotation_about(right, -dy)
-                self.free = step @ self.free
+                if self._set(context, step @ self.free):
+                    self.free = step @ self.free
             else:
-                self.angle = (event.mouse_x - self.mouse0[0]) * scale
-            self._set(context)
+                wanted = (event.mouse_x - self.mouse0[0]) * scale
+                if self._set(context, rib_alignment.rotation_about(self._axis(context), wanted)):
+                    self.angle = wanted
             self._status(context)
         elif event.type in {"F", "H", "T", "V", "X", "Y", "Z"} and event.value == "PRESS":
             self.mode = {"F": "FREE", "H": "HINGE", "T": "TWIST", "V": "VIEW"}.get(event.type, event.type)
@@ -296,6 +359,7 @@ def _rib_cache():
 
 
 _joints = {}
+_guards = {}
 
 
 @persistent
@@ -310,6 +374,7 @@ def _keep_attached(scene, depsgraph):
         return
     if len(moved) > 6:
         _rib_cache()
+        _guards.clear()
         return
     ribs = [n for n in moved if RIB_RE.match(n)]
     if not ribs:
@@ -336,6 +401,19 @@ def _keep_attached(scene, depsgraph):
                 T = np.eye(4)
                 T[:3, 3] = shift
                 _apply(obj, T)
+            if getattr(scene, "biomechanics_ribs_guard", False):
+                guard = _guards.get(name)
+                if guard is None:
+                    # baseline taken at the last accepted pose
+                    current = obj.matrix_world.copy()
+                    obj.matrix_world = Matrix(last.tolist())
+                    guard = _guards[name] = RibGuard(scene, obj)
+                    obj.matrix_world = current
+                hit = guard.blocked(np.array(obj.matrix_world, dtype=np.float64))
+                if hit is not None:  # refuse: back to the last pose that was clear
+                    obj.matrix_world = Matrix(last.tolist())
+                    scene["biomechanics_rib_guard_hit"] = f"{name} stopped by {hit[0]} ({hit[1]:.1f} mm)"
+                    continue
             cart = _cartilage_of(name)
             if cart is not None:  # the cartilage rides with the rib's whole change
                 final = np.array(obj.matrix_world, dtype=np.float64)
@@ -347,6 +425,7 @@ def _keep_attached(scene, depsgraph):
 
 def _toggle_keep(self, context):
     _joints.clear()
+    _guards.clear()
     if self.biomechanics_ribs_keep_joint:
         _rib_cache()
 
@@ -367,6 +446,10 @@ def draw_rib_tools(layout, context):
     row.operator("biomechanics.ct_reseat_ribs", icon="SNAP_ON")
     box.prop(context.scene, "biomechanics_ribs_follow")
     box.prop(context.scene, "biomechanics_ribs_keep_joint")
+    box.prop(context.scene, "biomechanics_ribs_guard")
+    hit = context.scene.get("biomechanics_rib_guard_hit")
+    if context.scene.biomechanics_ribs_guard and hit:
+        box.label(text=hit, icon="ERROR")
     if context.scene.biomechanics_ribs_keep_joint:
         box.label(text="Select a rib, R (or R R for free) rotates it about its joint", icon="INFO")
     box.operator("biomechanics.ct_align_ribs", icon="MOD_MIRROR")
@@ -384,6 +467,9 @@ def register():
     bpy.types.Scene.biomechanics_ribs_keep_joint = bpy.props.BoolProperty(
         name="Keep ribs on joint", default=False, update=_toggle_keep,
         description="A rib rotated with R (or R R) turns about its head: it stays attached to its vertebra")
+    bpy.types.Scene.biomechanics_ribs_guard = bpy.props.BoolProperty(
+        name="Stop ribs at bone contact", default=True,
+        description="While you rotate a rib, refuse any turn that pushes it into its vertebrae, the ribs above and below, the sternum or the shoulder blade")
     for handler in (_follow, _keep_attached):
         if handler not in bpy.app.handlers.depsgraph_update_post:
             bpy.app.handlers.depsgraph_update_post.append(handler)
@@ -394,8 +480,9 @@ def unregister():
         if handler in bpy.app.handlers.depsgraph_update_post:
             bpy.app.handlers.depsgraph_update_post.remove(handler)
     del bpy.types.Scene.biomechanics_ribs_follow
-    if hasattr(bpy.types.Scene, "biomechanics_ribs_keep_joint"):
-        del bpy.types.Scene.biomechanics_ribs_keep_joint
+    for prop in ("biomechanics_ribs_keep_joint", "biomechanics_ribs_guard"):
+        if hasattr(bpy.types.Scene, prop):
+            delattr(bpy.types.Scene, prop)
     for cls in reversed(CLASSES):
         try:
             bpy.utils.unregister_class(cls)
