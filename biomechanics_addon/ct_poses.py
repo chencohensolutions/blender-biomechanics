@@ -99,6 +99,10 @@ def carry_passengers(scene):
     from . import ct_strain_view
 
     ct_strain_view.refresh(scene)
+    if getattr(scene, "biomechanics_fabric", False):
+        from . import ct_fabric
+
+        ct_fabric.update(scene)
 
 
 def load_pose(scene, name):
@@ -219,6 +223,9 @@ def draw_poses(layout, context):
     from . import ct_strain_view
 
     ct_strain_view.draw(box, scene)
+    from . import ct_fabric
+
+    ct_fabric.draw(box, scene)
 
 
 CLASSES = (BIOMECHANICS_OT_save_pose, BIOMECHANICS_OT_load_pose, BIOMECHANICS_OT_delete_pose)
@@ -229,6 +236,9 @@ def register():
     from . import ct_strain_view
 
     ct_strain_view.register()
+    from . import ct_fabric
+
+    ct_fabric.register()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     scene = bpy.types.Scene
@@ -245,6 +255,9 @@ def unregister():
     from . import ct_strain_view
 
     ct_strain_view.unregister()
+    from . import ct_fabric
+
+    ct_fabric.unregister()
     for name in PROPERTIES:
         if hasattr(bpy.types.Scene, name):
             delattr(bpy.types.Scene, name)
