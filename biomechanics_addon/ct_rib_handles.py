@@ -58,8 +58,10 @@ def joint_points(scene):
         vert = next((b for b, _p in spec["points"] if b.startswith("vertebrae_")), None)
         if rib is None:
             continue
-        entry = out.setdefault(rib, {"vertebra": vert, "head": [], "tubercle": []})
-        entry["vertebra"] = entry["vertebra"] or vert
+        entry = out.setdefault(rib, {"vertebra": None, "head": [], "tubercle": []})
+        own = f"vertebrae_T{RIB_RE.match(rib).group(2)}" if RIB_RE.match(rib) else None
+        if vert == own or entry["vertebra"] is None:
+            entry["vertebra"] = vert  # the rib's own vertebra (ribs 2-9 also tie to the one above)
         for b, p in spec["points"]:
             if b == rib:
                 entry[key].append(np.asarray(p, dtype=np.float64))

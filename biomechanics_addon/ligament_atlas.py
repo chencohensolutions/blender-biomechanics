@@ -384,14 +384,20 @@ def costal_ligament_strings():
     entries = []
     for side in ("L", "R"):
         radiate = []
+        radiate_upper = []
         costotransverse = []
         for level in range(1, 13):
             rib = _rib(level, side)
             vertebra = f"T{level:02d}"
             radiate.append((f"rib {level}", ((rib, rib_head(level, side)), (vertebra, nearest_to(rib, rib_head(level, side))))))
+            if 2 <= level <= 9:
+                # ribs 2-9: the head sits between two vertebrae (demifacets of T(n-1) and T(n) and the
+                # disc between them), so the radiate ligament also fans up to the vertebra above
+                radiate_upper.append((f"rib {level}", ((rib, rib_head(level, side)), (f"T{level - 1:02d}", nearest_to(rib, rib_head(level, side))))))
             tubercle = rib_tubercle(level, side)
             costotransverse.append((f"rib {level}", ((rib, tubercle), (vertebra, nearest_to(rib, tubercle, {"A": (0.0, 0.7)})))))
         entries += _bundle("radiate", "Radiate (costovertebral) ligament", "ligament_costal", "costal", side, radiate)
+        entries += _bundle("radiate_upper", "Radiate (costovertebral) ligament, upper", "ligament_costal", "costal", side, radiate_upper)
         entries += _bundle("costotransverse", "Costotransverse ligament", "ligament_costal", "costal", side, costotransverse)
     return entries
 
