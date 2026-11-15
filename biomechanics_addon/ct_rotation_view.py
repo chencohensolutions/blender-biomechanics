@@ -257,6 +257,7 @@ def draw(layout, scene):
     if not scene.biomechanics_rotation_colors:
         return
     box.prop(scene, "biomechanics_rotation_mode", expand=True)
+    box.operator("biomechanics.inspect_rotation", icon="EYEDROPPER")
     box.prop(scene, "biomechanics_rotation_axes")
     if scene.biomechanics_rotation_axes:
         box.label(text="line = rotation axis, white star = centre, arrow = direction (right hand)", icon="INFO")
@@ -272,7 +273,142 @@ def draw(layout, scene):
         column.label(text=f"  {name}  {degrees:.1f} deg")
 
 
+# ---------------------------------------------------------------- hover inspector
+
+
+def _ray_bone(context, event, allowed):
+    """(object, world point) of the first posed bone under the mouse, skipping strings and fabric."""
+    from bpy_extras import view3d_utils  # pyright: ignore[reportMissingImports]
+
+    region, rv3d = context.region, context.region_data
+    coord = (event.mouse_region_x, event.mouse_region_y)
+    origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, coord)
+    direction = view3d_utils.region_2d_to_vector_3d(region, rv3d, coord)
+    depsgraph = context.evaluated_depsgraph_get()
+    for _step in range(12):
+        hit, location, _normal, _index, obj, _matrix = context.scene.ray_cast(depsgraph, origin, direction)
+        if not hit:
+            return None, None
+        if obj is not None and obj.name in allowed:
+            return obj, np.array(location, dtype=np.float64)
+        origin = location + direction * 1e-4
+    return None, None
+
+
+class BIOMECHANICS_OT_inspect_rotation(bpy.types.Operator):
+    """Hover over any bone: see the centre of rotation, the axis, and the circle that spot travels from the From pose to the To pose (Esc or right click ends)"""
+
+    bl_idname = "biomechanics.inspect_rotation"
+    bl_label = "Inspect by Hovering"
+
+    @classmethod
+    def poll(cls, context):
+        scene = context.scene
+        return context.area is not None and context.area.type == "VIEW_3D" and bool(scene.biomechanics_pose_a) and bool(scene.biomechanics_pose_b)
+
+    def invoke(self, context, event):
+        scene = context.scene
+        self.motions = {obj.name: D for obj, D in motions(scene, scene.biomechanics_pose_a, scene.biomechanics_pose_b, scene.biomechanics_rotation_mode)}
+        self.info = None
+        self._handle_view = bpy.types.SpaceView3D.draw_handler_add(self._draw_view, (), "WINDOW", "POST_VIEW")
+        self._handle_text = bpy.types.SpaceView3D.draw_handler_add(self._draw_text, (context,), "WINDOW", "POST_PIXEL")
+        context.window_manager.modal_handler_add(self)
+        context.area.header_text_set("Inspect rotation: hover a bone  |  Esc / right click: done  |  navigation works as usual")
+        return {"RUNNING_MODAL"}
+
+    def _finish(self, context):
+        for handle in (self._handle_view, self._handle_text):
+            bpy.types.SpaceView3D.draw_handler_remove(handle, "WINDOW")
+        context.area.header_text_set(None)
+        context.area.tag_redraw()
+
+    def modal(self, context, event):
+        if event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS":
+            self._finish(context)
+            return {"FINISHED"}
+        if event.type == "MOUSEMOVE":
+            obj, hit = _ray_bone(context, event, self.motions)
+            self.info = None
+            if obj is not None:
+                D = self.motions[obj.name]
+                axis = screw_axis(D)
+                if axis is not None:
+                    point, u, degrees = axis
+                    centre = point + ((hit - point) @ u) * u  # centre of this spot's circle
+                    radius_vec = hit - centre
+                    radius = float(np.linalg.norm(radius_vec))
+                    slide = float(D[:3, 3] @ u - (point - D[:3, :3] @ point) @ u)  # movement along the axis
+                    self.info = dict(name=obj.name, hit=hit, centre=centre, u=u, degrees=degrees, radius=radius, slide=slide, colour=ramp(degrees))
+            context.area.tag_redraw()
+            return {"PASS_THROUGH"}
+        return {"PASS_THROUGH"}
+
+    def _draw_view(self):
+        info = self.info
+        if not info:
+            return
+        hit, centre, u, degrees, radius, colour = info["hit"], info["centre"], info["u"], info["degrees"], info["radius"], info["colour"]
+        shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+        gpu.state.depth_test_set("NONE")
+        gpu.state.blend_set("ALPHA")
+        gpu.state.line_width_set(3.0)
+        try:
+            e1 = (hit - centre) / max(radius, 1e-9)
+            e2 = np.cross(u, e1)
+            half = max(radius, 0.01) * 1.5
+            axis_line = [tuple(centre - u * half), tuple(centre + u * half)]
+            shader.bind()
+            shader.uniform_float("color", (1.0, 1.0, 1.0, 0.9))
+            batch_for_shader(shader, "LINES", {"pos": axis_line}).draw(shader)
+            # the full circle of rotation (faint) and the travelled arc from the From pose to here (bright)
+            full = [centre + radius * (math.cos(a) * e1 + math.sin(a) * e2) for a in np.linspace(0, 2 * math.pi, 73)]
+            shader.uniform_float("color", (*colour, 0.35))
+            batch_for_shader(shader, "LINE_STRIP", {"pos": [tuple(p) for p in full]}).draw(shader)
+            theta = math.radians(degrees)
+            arc = [centre + radius * (math.cos(-a) * e1 + math.sin(-a) * e2) for a in np.linspace(0, theta, 30)]  # back to the From pose
+            shader.uniform_float("color", (*colour, 1.0))
+            batch_for_shader(shader, "LINE_STRIP", {"pos": [tuple(p) for p in arc]}).draw(shader)
+            # spokes: centre -> start and centre -> now, and an arrowhead at "now"
+            spokes = [tuple(centre), tuple(arc[-1]), tuple(centre), tuple(hit)]
+            tangent = e2  # direction of travel at the hovered spot (positive turn about u)
+            spokes += [tuple(hit), tuple(hit - tangent * radius * 0.15 + e1 * radius * 0.08), tuple(hit), tuple(hit - tangent * radius * 0.15 - e1 * radius * 0.08)]
+            batch_for_shader(shader, "LINES", {"pos": spokes}).draw(shader)
+            star = []
+            r = max(radius * 0.08, 0.002)
+            for axis in (e1, e2, u):
+                star += [tuple(centre - axis * r), tuple(centre + axis * r)]
+            shader.uniform_float("color", (1.0, 1.0, 1.0, 1.0))
+            batch_for_shader(shader, "LINES", {"pos": star}).draw(shader)
+        finally:
+            gpu.state.line_width_set(1.0)
+            gpu.state.blend_set("NONE")
+            gpu.state.depth_test_set("LESS_EQUAL")
+
+    def _draw_text(self, context):
+        import blf  # pyright: ignore[reportMissingImports]
+
+        info = self.info
+        if not info:
+            return
+        system = bpy.context.preferences.system
+        k = system.ui_scale * system.pixel_size
+        lines = [
+            info["name"],
+            f"turns {info['degrees']:.1f} deg about this axis",
+            f"this spot: {info['radius'] * 1000:.0f} mm from the axis, travels {math.radians(info['degrees']) * info['radius'] * 1000:.0f} mm along the arc",
+            f"slide along the axis {info['slide'] * 1000:+.1f} mm",
+        ]
+        blf.size(0, 14 * k)
+        y = 40 * k + len(lines) * 20 * k
+        for line in lines:
+            blf.color(0, 1, 1, 1, 1)
+            blf.position(0, 20 * k, y, 0)
+            blf.draw(0, line)
+            y -= 20 * k
+
+
 def register():
+    bpy.utils.register_class(BIOMECHANICS_OT_inspect_rotation)
     scene = bpy.types.Scene
     scene.biomechanics_rotation_axes = bpy.props.BoolProperty(
         name="Show axes and centres", default=True, update=_update_mode,
@@ -288,6 +424,10 @@ def register():
 
 def unregister():
     _set_overlay(False)
+    try:
+        bpy.utils.unregister_class(BIOMECHANICS_OT_inspect_rotation)
+    except RuntimeError:
+        pass
     for prop in ("biomechanics_rotation_colors", "biomechanics_rotation_mode", "biomechanics_rotation_axes"):
         if hasattr(bpy.types.Scene, prop):
             delattr(bpy.types.Scene, prop)
