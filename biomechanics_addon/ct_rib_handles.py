@@ -496,6 +496,68 @@ class BIOMECHANICS_OT_ct_reseat_ribs(bpy.types.Operator):
         return {"FINISHED"}
 
 
+# ---------------------------------------------------------------- symmetric joints
+
+
+def symmetric_joints(scene, levels=None):
+    """Move each left/right rib pair so their heads are mirror images about their vertebra's own
+    mirror plane, meeting halfway (each head moves half the mismatch; orientations are kept).
+    Returns {level: mismatch mm before}."""
+    points = joint_points(scene)
+    units = ct_rig._units(scene)
+    done = {}
+    for level in range(1, 13):
+        if levels is not None and level not in levels:
+            continue
+        left, right = bpy.data.objects.get(f"rib_left_{level}"), bpy.data.objects.get(f"rib_right_{level}")
+        pl, pr = points.get(f"rib_left_{level}"), points.get(f"rib_right_{level}")
+        if left is None or right is None or not pl or not pr or pl["head"] is None or pr["head"] is None:
+            continue
+        vert = bpy.data.objects.get(pl["vertebra"] or pr["vertebra"] or "")
+        Dl, Dr = _delta(left), _delta(right)
+        head_l = Dl[:3, :3] @ pl["head"] + Dl[:3, 3]
+        head_r = Dr[:3, :3] @ pr["head"] + Dr[:3, 3]
+        normal, point = _mirror_plane(scene, vert, 0.5 * (head_l + head_r))
+
+        def mirror(x):
+            return x - 2.0 * ((x - point) @ normal) * normal
+
+        target_l = 0.5 * (head_l + mirror(head_r))
+        target_r = mirror(target_l)
+        done[level] = float(np.linalg.norm(head_l - mirror(head_r)) * units)
+        for obj, head, target in ((left, head_l, target_l), (right, head_r, target_r)):
+            T = np.eye(4)
+            T[:3, 3] = target - head
+            _apply(obj, T)
+            cart = _cartilage_of(obj.name)
+            if cart is not None:
+                _apply(cart, T)
+    bpy.context.view_layer.update()
+    return done
+
+
+class BIOMECHANICS_OT_ct_symmetric_rib_joints(bpy.types.Operator):
+    """Make the rib-spine joints symmetric: each left/right pair's heads move to mirror positions on their vertebra (halfway each); selected ribs' levels, or all"""
+
+    bl_idname = "biomechanics.ct_symmetric_rib_joints"
+    bl_label = "Symmetric Rib Joints"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return ct_rig.is_ct_scene(context.scene) and not ct_rig.solver_running()
+
+    def execute(self, context):
+        levels = {int(RIB_RE.match(o.name).group(2)) for o in context.selected_objects if is_rib(o)} or None
+        done = symmetric_joints(context.scene, levels)
+        if not done:
+            self.report({"WARNING"}, "no rib pair with joint strings found")
+            return {"CANCELLED"}
+        worst = max(done.items(), key=lambda kv: kv[1])
+        self.report({"INFO"}, f"{len(done)} rib pairs made symmetric; largest mismatch was {worst[1]:.1f} mm (rib {worst[0]})")
+        return {"FINISHED"}
+
+
 # ---------------------------------------------------------------- follow the vertebra
 
 _last = {}
@@ -640,6 +702,7 @@ def draw_rib_tools(layout, context):
     row = box.row(align=True)
     row.operator("biomechanics.ct_swing_rib", icon="DRIVER_ROTATIONAL_DIFFERENCE")
     row.operator("biomechanics.ct_reseat_ribs", icon="SNAP_ON")
+    box.operator("biomechanics.ct_symmetric_rib_joints", icon="MOD_MIRROR")
     box.prop(context.scene, "biomechanics_ribs_follow")
     box.prop(context.scene, "biomechanics_ribs_keep_joint")
     box.prop(context.scene, "biomechanics_ribs_guard")
@@ -651,7 +714,7 @@ def draw_rib_tools(layout, context):
     box.operator("biomechanics.ct_align_ribs", icon="MOD_MIRROR")
 
 
-CLASSES = (BIOMECHANICS_OT_ct_swing_rib, BIOMECHANICS_OT_ct_reseat_ribs)
+CLASSES = (BIOMECHANICS_OT_ct_swing_rib, BIOMECHANICS_OT_ct_reseat_ribs, BIOMECHANICS_OT_ct_symmetric_rib_joints)
 
 
 def register():
