@@ -234,6 +234,7 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
         self.mouse0 = (event.mouse_x, event.mouse_y)
         self.angle = 0.0
         self.free = np.eye(3)
+        self.base = np.eye(3)  # turn already made in earlier modes; switching keeps it
         self.buttons = []
         # see-through ribs: the one you turn, its partner on the other side, and the partner
         # mirrored across the body midline (the shape to match)
@@ -289,10 +290,19 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
                 return mode
         return None
 
+    def _delta(self, context):
+        """The turn of the current mode (on top of `base`)."""
+        return self.free if self.mode == "FREE" else rib_alignment.rotation_about(self._axis(context), self.angle)
+
+    def _total_degrees(self, context):
+        R = self._delta(context) @ self.base
+        return math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(R) - 1) / 2))))
+
     def _switch(self, context, event, mode):
+        # keep what this mode did, then start the new mode from there
+        self.base = self._delta(context) @ self.base
         self.mode = mode
-        if self.mode != "FREE":
-            self.free = np.eye(3)
+        self.free = np.eye(3)
         self.angle = 0.0
         self.mouse0 = (event.mouse_x, event.mouse_y)
         self._set(context)
@@ -300,9 +310,9 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
 
     def _axis(self, context):
         if self.mode == "HINGE":
-            return self.hinge
+            return self.base @ self.hinge  # the rib's own axes turn with it
         if self.mode == "TWIST":
-            return self.length_axis
+            return self.base @ self.length_axis
         if self.mode == "VIEW":
             v = context.region_data.view_rotation @ Vector((0.0, 0.0, 1.0))
             return np.array(v, dtype=np.float64)
@@ -310,10 +320,9 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
 
     def _status(self, context):
         if self.mode == "FREE":
-            turned = math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(self.free) - 1) / 2))))
-            what = f"{turned:.1f} deg, free"
+            what = f"free, {self._total_degrees(context):.1f} deg in all"
         else:
-            what = f"{math.degrees(self.angle):+.1f} deg about {self.mode.lower()} axis"
+            what = f"{math.degrees(self.angle):+.1f} deg about {self.mode.lower()} axis, {self._total_degrees(context):.1f} deg in all"
         if self.hit is not None:
             what += f"  BLOCKED by {self.hit[0]} ({self.hit[1]:.1f} mm)"
         context.area.header_text_set(f"Swing {context.active_object.name}: {what}  |  F free  H hinge  T twist  V view  X Y Z  |  Shift fine  |  LMB/Enter keep  RMB/Esc back")
@@ -333,8 +342,8 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
     def _set(self, context, R=None):
         """Place the rib; with the guard on, a pose that pushes into a neighbour is refused."""
         if R is None:
-            R = self.free if self.mode == "FREE" else rib_alignment.rotation_about(self._axis(context), self.angle)
-        T = self._transform(context, R)
+            R = self._delta(context)
+        T = self._transform(context, R @ self.base)
         if self.guard is not None:
             self.hit = self.guard.blocked(T @ self.start_all[0])
             if self.hit is not None:
@@ -421,11 +430,11 @@ class _SwingOverlay:
             op.buttons.append(((x, y, x + width, y + height), mode))
             x += width + gap
         # angle and contact read-out above the bar
+        total = op._total_degrees(context)
         if op.mode == "FREE":
-            turned = math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(op.free) - 1) / 2))))
-            info = f"{op.objects[0].name}: turned {turned:.1f} deg (free)"
+            info = f"{op.objects[0].name}: free, {total:.1f} deg in all"
         else:
-            info = f"{op.objects[0].name}: {math.degrees(op.angle):+.1f} deg about {op.mode.lower()}"
+            info = f"{op.objects[0].name}: {math.degrees(op.angle):+.1f} deg about {op.mode.lower()}, {total:.1f} deg in all"
         if op.hit is not None:
             info += f"   BLOCKED by {op.hit[0]} ({op.hit[1]:.1f} mm)"
         blf.size(font, 15 * k)
