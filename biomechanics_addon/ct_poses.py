@@ -145,6 +145,13 @@ def _pose_items(self, context):
     return [(name, name, "") for name in names] or [("", "(no saved poses)", "")]
 
 
+def _pose_pick(scene, context):
+    """A new From / To pose: recolour the rotation view for the new pair."""
+    from . import ct_rotation_view
+
+    ct_rotation_view.refresh(scene)
+
+
 def _update_blend(scene, context):
     if scene.biomechanics_pose_a and scene.biomechanics_pose_b:
         blend_poses(scene, scene.biomechanics_pose_a, scene.biomechanics_pose_b, scene.biomechanics_pose_blend)
@@ -223,9 +230,10 @@ def draw_poses(layout, context):
     from . import ct_strain_view
 
     ct_strain_view.draw(box, scene)
-    from . import ct_fabric
+    from . import ct_fabric, ct_rotation_view
 
     ct_fabric.draw(box, scene)
+    ct_rotation_view.draw(box, scene)
 
 
 CLASSES = (BIOMECHANICS_OT_save_pose, BIOMECHANICS_OT_load_pose, BIOMECHANICS_OT_delete_pose)
@@ -236,15 +244,16 @@ def register():
     from . import ct_strain_view
 
     ct_strain_view.register()
-    from . import ct_fabric
+    from . import ct_fabric, ct_rotation_view
 
     ct_fabric.register()
+    ct_rotation_view.register()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     scene = bpy.types.Scene
     scene.biomechanics_pose_name = bpy.props.StringProperty(name="Pose Name", default="My pose")
-    scene.biomechanics_pose_a = bpy.props.EnumProperty(name="From", items=_pose_items)
-    scene.biomechanics_pose_b = bpy.props.EnumProperty(name="To", items=_pose_items)
+    scene.biomechanics_pose_a = bpy.props.EnumProperty(name="From", items=_pose_items, update=_pose_pick)
+    scene.biomechanics_pose_b = bpy.props.EnumProperty(name="To", items=_pose_items, update=_pose_pick)
     scene.biomechanics_pose_blend = bpy.props.FloatProperty(
         name="Blend", description="0 shows the first pose, 1 the second; in between blends them",
         min=0.0, max=1.0, default=0.0, update=_update_blend,
@@ -255,9 +264,10 @@ def unregister():
     from . import ct_strain_view
 
     ct_strain_view.unregister()
-    from . import ct_fabric
+    from . import ct_fabric, ct_rotation_view
 
     ct_fabric.unregister()
+    ct_rotation_view.unregister()
     for name in PROPERTIES:
         if hasattr(bpy.types.Scene, name):
             delattr(bpy.types.Scene, name)
