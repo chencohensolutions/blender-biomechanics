@@ -199,6 +199,28 @@ def _draw_rect(x0, y0, x1, y1, color):
 # ---------------------------------------------------------------- swing
 
 
+_running_swings = []  # live Swing Rib runs, so an add-on reload can end them cleanly
+
+
+def _end_running_swings():
+    """Put back the rib of any swing still running and clear its overlay (used on unregister)."""
+    for op in list(_running_swings):
+        try:
+            for o, m in zip(op.objects, op.start_all):
+                o.matrix_world = Matrix(m.tolist())
+            for handle in (getattr(op, "_draw_view", None), getattr(op, "_draw_pixel", None)):
+                if handle is not None:
+                    bpy.types.SpaceView3D.draw_handler_remove(handle, "WINDOW")
+        except Exception:  # noqa: BLE001 - the operator may already be half gone
+            pass
+    _running_swings.clear()
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.header_text_set(None)
+                area.tag_redraw()
+
+
 class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
     """Rotate the active rib about its costovertebral joint: drag in any direction (F free), or H hinge, T twist, V view, X/Y/Z world axes; Shift fine"""
 
@@ -272,10 +294,13 @@ class BIOMECHANICS_OT_ct_swing_rib(bpy.types.Operator):
         self._draw_view = bpy.types.SpaceView3D.draw_handler_add(_SwingOverlay.view, args, "WINDOW", "POST_VIEW")
         self._draw_pixel = bpy.types.SpaceView3D.draw_handler_add(_SwingOverlay.pixel, args, "WINDOW", "POST_PIXEL")
         context.window_manager.modal_handler_add(self)
+        _running_swings.append(self)
         self._status(context)
         return {"RUNNING_MODAL"}
 
     def _finish(self, context):
+        if self in _running_swings:
+            _running_swings.remove(self)
         for handle in (getattr(self, "_draw_view", None), getattr(self, "_draw_pixel", None)):
             if handle is not None:
                 bpy.types.SpaceView3D.draw_handler_remove(handle, "WINDOW")
@@ -761,6 +786,7 @@ def register():
 
 
 def unregister():
+    _end_running_swings()
     for handler in (_follow, _keep_attached):
         if handler in bpy.app.handlers.depsgraph_update_post:
             bpy.app.handlers.depsgraph_update_post.remove(handler)
