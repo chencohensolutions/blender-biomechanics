@@ -597,14 +597,19 @@ def _follow(scene, depsgraph):
             if last is None or np.allclose(now, last, atol=1e-9):
                 continue
             T = now @ np.linalg.inv(last)
-            level = VERT_RE.match(name).group(1)
-            for rib in (f"rib_left_{level}", f"rib_right_{level}"):
-                r = bpy.data.objects.get(rib)
-                if r is not None:
-                    _apply(r, T)
-                    cart = _cartilage_of(rib)
-                    if cart is not None:
-                        _apply(cart, T)
+            level = int(VERT_RE.match(name).group(1))
+            # its own ribs follow fully; ribs 2-9 one level below hang their heads on this vertebra
+            # too (between two vertebrae), so they follow half the move
+            followers = [(level, 1.0)] + ([(level + 1, 0.5)] if 2 <= level + 1 <= 9 else [])
+            for rib_level, share in followers:
+                part = T if share >= 1.0 else _partial(T, share)
+                for rib in (f"rib_left_{rib_level}", f"rib_right_{rib_level}"):
+                    r = bpy.data.objects.get(rib)
+                    if r is not None:
+                        _apply(r, part)
+                        cart = _cartilage_of(rib)
+                        if cart is not None:
+                            _apply(cart, part)
     finally:
         _busy = False
 
@@ -688,6 +693,16 @@ def _toggle_keep(self, context):
     _guards.clear()
     if self.biomechanics_ribs_keep_joint:
         _rib_cache()
+
+
+def _partial(T, share):
+    """`share` of the rigid motion T (rotation slerped from identity, translation scaled)."""
+    m = Matrix(T.tolist())
+    location, rotation, _scale = m.decompose()
+    from mathutils import Quaternion  # pyright: ignore[reportMissingImports]
+
+    part = Matrix.Translation(location * share) @ Quaternion().slerp(rotation, share).to_matrix().to_4x4()
+    return np.array(part, dtype=np.float64)
 
 
 def _toggle_follow(self, context):
