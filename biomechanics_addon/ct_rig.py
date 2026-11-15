@@ -80,7 +80,7 @@ DISC_BAND_MM = 2.0
 COLLISION_SAMPLES = 1200
 TICK = 1.0 / 60.0
 # Learned bundles must match the exported package (bodies, pairs, muscle groups): versioned with it.
-LIMITS_BUNDLE = "ct_joint_limits_fullbody_7"
+LIMITS_BUNDLE = "ct_joint_limits_fullbody_8"
 PREDICTOR_BUNDLE = "ct_pose_predictor_fullbody_6"
 DISC_INTERVAL = 1.0 / 20.0
 LIGAMENT_COLOR = (0.1, 0.35, 1.0, 1.0)
