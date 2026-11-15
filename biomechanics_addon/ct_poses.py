@@ -206,6 +206,71 @@ class BIOMECHANICS_OT_delete_pose(bpy.types.Operator):
         return {"FINISHED"}
 
 
+ANIM_TARGET = "Animation target"
+
+
+def clear_animation():
+    for obj in _objects():
+        if obj.animation_data is not None:
+            obj.animation_data_clear()
+
+
+def animate(scene, start, target, seconds=8.0, key_every=4):
+    """Keyframe every bone, disc and cartilage from pose `start` to pose `target` over `seconds`
+    (ease in and out). The scene timeline is set to the animation; the last frame is the target."""
+    fps = scene.render.fps / max(scene.render.fps_base, 1e-6)
+    frames = max(2, int(round(seconds * fps)))
+    clear_animation()
+    objects = list(_objects())
+    for obj in objects:
+        obj.rotation_mode = "QUATERNION"
+    steps = list(range(0, frames + 1, key_every))
+    if steps[-1] != frames:
+        steps.append(frames)
+    for frame in steps:
+        t = frame / frames
+        blend_poses(scene, start, target, t * t * (3.0 - 2.0 * t))
+        for obj in objects:
+            obj.keyframe_insert("location", frame=frame + 1)
+            obj.keyframe_insert("rotation_quaternion", frame=frame + 1)
+    scene.frame_start, scene.frame_end = 1, frames + 1
+    scene.frame_set(frames + 1)
+    return frames + 1
+
+
+class BIOMECHANICS_OT_animate_to_pose(bpy.types.Operator):
+    """Animate from the chosen start pose (Scan by default) to the pose on screen: press play to watch"""
+
+    bl_idname = "biomechanics.animate_to_pose"
+    bl_label = "Animate from Scan"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        scene = context.scene
+        start = scene.biomechanics_anim_start or "Scan"
+        if start not in pose_names(scene):
+            self.report({"ERROR"}, f"no saved pose '{start}'")
+            return {"CANCELLED"}
+        _stop_solver()
+        clear_animation()  # the pose on screen is what the bones show now, not the old animation
+        save_pose(scene, ANIM_TARGET)
+        last = animate(scene, start, ANIM_TARGET, scene.biomechanics_anim_seconds)
+        self.report({"INFO"}, f"{start} -> pose on screen over {scene.biomechanics_anim_seconds:.0f} s (frames 1-{last}); press play")
+        return {"FINISHED"}
+
+
+class BIOMECHANICS_OT_clear_animation(bpy.types.Operator):
+    """Remove the pose animation; the bones stay where they are"""
+
+    bl_idname = "biomechanics.clear_pose_animation"
+    bl_label = "Clear Animation"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        clear_animation()
+        return {"FINISHED"}
+
+
 def draw_poses(layout, context):
     """The Poses box: save, the saved list (load / delete), and the compare slider."""
     scene = context.scene
@@ -227,6 +292,14 @@ def draw_poses(layout, context):
         row.prop(scene, "biomechanics_pose_a", text="")
         row.prop(scene, "biomechanics_pose_b", text="")
         compare.prop(scene, "biomechanics_pose_blend", slider=True)
+    anim = box.column(align=True)
+    anim.label(text="Animation", icon="PLAY")
+    row = anim.row(align=True)
+    row.prop(scene, "biomechanics_anim_start", text="From")
+    row.prop(scene, "biomechanics_anim_seconds", text="Seconds")
+    row = anim.row(align=True)
+    row.operator(BIOMECHANICS_OT_animate_to_pose.bl_idname, text=f"Animate from {scene.biomechanics_anim_start or 'Scan'} to this pose", icon="ANIM")
+    row.operator(BIOMECHANICS_OT_clear_animation.bl_idname, text="", icon="X")
     from . import ct_strain_view
 
     ct_strain_view.draw(box, scene)
@@ -236,8 +309,10 @@ def draw_poses(layout, context):
     ct_rotation_view.draw(box, scene)
 
 
-CLASSES = (BIOMECHANICS_OT_save_pose, BIOMECHANICS_OT_load_pose, BIOMECHANICS_OT_delete_pose)
-PROPERTIES = ("biomechanics_pose_name", "biomechanics_pose_a", "biomechanics_pose_b", "biomechanics_pose_blend")
+CLASSES = (BIOMECHANICS_OT_save_pose, BIOMECHANICS_OT_load_pose, BIOMECHANICS_OT_delete_pose,
+           BIOMECHANICS_OT_animate_to_pose, BIOMECHANICS_OT_clear_animation)
+PROPERTIES = ("biomechanics_pose_name", "biomechanics_pose_a", "biomechanics_pose_b", "biomechanics_pose_blend",
+              "biomechanics_anim_start", "biomechanics_anim_seconds")
 
 
 def register():
@@ -252,6 +327,8 @@ def register():
         bpy.utils.register_class(cls)
     scene = bpy.types.Scene
     scene.biomechanics_pose_name = bpy.props.StringProperty(name="Pose Name", default="My pose")
+    scene.biomechanics_anim_start = bpy.props.StringProperty(name="Start pose", default="Scan", description="Saved pose the animation starts from")
+    scene.biomechanics_anim_seconds = bpy.props.FloatProperty(name="Seconds", default=8.0, min=1.0, max=60.0, description="Length of the animation")
     scene.biomechanics_pose_a = bpy.props.EnumProperty(name="From", items=_pose_items, update=_pose_pick)
     scene.biomechanics_pose_b = bpy.props.EnumProperty(name="To", items=_pose_items, update=_pose_pick)
     scene.biomechanics_pose_blend = bpy.props.FloatProperty(
