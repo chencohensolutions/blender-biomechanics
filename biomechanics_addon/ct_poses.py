@@ -311,6 +311,9 @@ def draw_poses(layout, context):
     from . import ct_pin
 
     ct_pin.draw(anim, scene)
+    from . import ct_motion_heat
+
+    ct_motion_heat.draw(anim, scene)
     from . import ct_strain_view
 
     ct_strain_view.draw(box, scene)
@@ -337,6 +340,9 @@ def register():
     from . import ct_pin
 
     ct_pin.register()
+    from . import ct_motion_heat
+
+    ct_motion_heat.register()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     scene = bpy.types.Scene
@@ -362,6 +368,9 @@ def unregister():
     from . import ct_pin
 
     ct_pin.unregister()
+    from . import ct_motion_heat
+
+    ct_motion_heat.unregister()
     for name in PROPERTIES:
         if hasattr(bpy.types.Scene, name):
             delattr(bpy.types.Scene, name)
