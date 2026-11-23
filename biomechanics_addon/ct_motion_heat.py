@@ -1,7 +1,9 @@
 """Movement heat map: colour every spot of every bone by how far it travels in the animation.
 
 For each vertex the largest distance from where it starts (first frame) over the whole animation
-is measured, as seen on screen: with a pinned point the map is relative to that pin. Blue = still,
+is measured. "Whole model" (default) first takes out the body's overall shift and tilt (the rigid
+move that best lays the whole skeleton back on its first frame); "Space / pin" measures it as seen
+on screen, relative to the pinned point when one is pinned. Blue = still,
 then cyan, green, yellow, red = moves the most (the scale's top is the 98th percentile so a few
 fast spots do not wash the rest out). The colours go in a "Movement" colour attribute on each
 mesh and the viewport switches to Attribute colours; switching off puts Material colours back.
@@ -76,6 +78,41 @@ def _np(matrix):
     return np.array([list(row) for row in matrix], dtype=np.float64)
 
 
+def _kabsch(source, target):
+    """Rigid 4x4 that best moves points `source` onto `target` (least squares)."""
+    cs, ct = source.mean(0), target.mean(0)
+    u, _s, vt = np.linalg.svd((source - cs).T @ (target - ct))
+    sign = np.sign(np.linalg.det(vt.T @ u.T))
+    rotation = vt.T @ np.diag([1.0, 1.0, sign]) @ u.T
+    m = np.eye(4)
+    m[:3, :3] = rotation
+    m[:3, 3] = ct - rotation @ cs
+    return m
+
+
+def _whole_model_views(objects, frames, raw, per_object=400):
+    """Per frame, the rigid move that best lays the whole skeleton back on its first frame: what is
+    left over is movement relative to the whole model (the body's overall shift and tilt removed).
+    Every object counts by its size (a sample of its vertices, as many as its share allows)."""
+    total = sum(len(obj.data.vertices) for obj in objects) or 1
+    samples = []
+    for obj in objects:
+        count = len(obj.data.vertices)
+        if count == 0:
+            continue
+        take = max(4, int(per_object * len(objects) * count / total))
+        co = np.empty(count * 3, dtype=np.float32)
+        obj.data.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)[:: max(1, count // take)].astype(np.float64)
+        samples.append((obj, co))
+
+    def world(frame):
+        return np.concatenate([co @ raw(obj, frame)[:3, :3].T + raw(obj, frame)[:3, 3] for obj, co in samples])
+
+    first = world(frames[0])
+    return [_kabsch(world(frame), first) for frame in frames]
+
+
 def compute(scene, step=4):
     """Per object: max displacement (metres) of each vertex from the first frame. Returns {name: array}."""
     from . import ct_pin
@@ -90,11 +127,12 @@ def compute(scene, step=4):
         m = _fcurve_matrix(obj, frame)
         return static[obj.name] if m is None else m
 
-    pin = ct_pin.pin_info() if ct_pin.active(scene) else None
-    pinned = bpy.data.objects.get(pin["bone"]) if pin else None
-    views = []
-    for frame in frames:
-        views.append(ct_pin.correction(raw(pinned, frame), scene) if pinned is not None else np.eye(4))
+    if getattr(scene, "biomechanics_motion_heat_frame", "MODEL") == "MODEL":
+        views = _whole_model_views(objects, frames, raw)
+    else:
+        pin = ct_pin.pin_info() if ct_pin.active(scene) else None
+        pinned = bpy.data.objects.get(pin["bone"]) if pin else None
+        views = [ct_pin.correction(raw(pinned, frame), scene) if pinned is not None else np.eye(4) for frame in frames]
     out = {}
     for obj in objects:
         co = np.empty(len(obj.data.vertices) * 3, dtype=np.float32)
@@ -163,6 +201,11 @@ def _update(scene, _context):
         hide(scene)
 
 
+def _update_frame(scene, _context):
+    if scene.biomechanics_motion_heat:
+        show(scene)
+
+
 class BIOMECHANICS_OT_motion_heat_refresh(bpy.types.Operator):
     """Measure the animation again (after a new animation or a new pin)"""
 
@@ -179,7 +222,9 @@ def draw(layout, scene):
     row = box.row(align=True)
     row.prop(scene, "biomechanics_motion_heat", toggle=True, icon="MOD_DYNAMICPAINT")
     if not scene.biomechanics_motion_heat:
+        box.prop(scene, "biomechanics_motion_heat_frame", expand=True)
         return
+    box.prop(scene, "biomechanics_motion_heat_frame", expand=True)
     row.operator(BIOMECHANICS_OT_motion_heat_refresh.bl_idname, text="", icon="FILE_REFRESH")
     if _result:
         top = _result["top_mm"]
@@ -195,14 +240,19 @@ def draw(layout, scene):
 
 def register():
     bpy.utils.register_class(BIOMECHANICS_OT_motion_heat_refresh)
+    bpy.types.Scene.biomechanics_motion_heat_frame = bpy.props.EnumProperty(
+        name="Relative to", default="MODEL", update=_update_frame,
+        items=(("MODEL", "Whole model", "The body's overall shift and tilt are taken out: only how the parts move against the whole skeleton"),
+               ("SCREEN", "Space / pin", "Movement in space as on screen (relative to the pinned point when one is pinned)")))
     bpy.types.Scene.biomechanics_motion_heat = bpy.props.BoolProperty(
         name="Movement Heat Map", default=False, update=_update,
         description="Colour every spot of every bone by how far it travels in the animation (relative to the pinned point when one is pinned): blue still, red moves most")
 
 
 def unregister():
-    if hasattr(bpy.types.Scene, "biomechanics_motion_heat"):
-        del bpy.types.Scene.biomechanics_motion_heat
+    for name in ("biomechanics_motion_heat", "biomechanics_motion_heat_frame"):
+        if hasattr(bpy.types.Scene, name):
+            delattr(bpy.types.Scene, name)
     try:
         bpy.utils.unregister_class(BIOMECHANICS_OT_motion_heat_refresh)
     except RuntimeError:
