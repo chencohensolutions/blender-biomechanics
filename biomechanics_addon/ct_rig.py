@@ -1817,8 +1817,10 @@ class SolverLink:
         """Pin bone `name` at the user's matrix: the solver pulls it there and the rest follows."""
         from .chain_solver import matrix_to_quat
 
+        from . import ct_pin
+
         index = self.order.index(name)
-        array = _np_matrix(matrix)
+        array = _np_matrix(ct_pin.to_raw(matrix))  # on screen -> solver coordinates when a point is pinned
         center = array[:3, :3] @ self.centers[name] + array[:3, 3]
         self.handle = name
         self.state.set_target(index, np.concatenate((center, matrix_to_quat(array[:3, :3]))))
@@ -1839,6 +1841,26 @@ class SolverLink:
         self.last_seq = seq
         bones = bone_objects()
         written = {}
+        raw = {}
+        for index, name in enumerate(self.order):
+            if name in self.fixed or name == self.handle or name not in bones:
+                continue
+            rotation = quat_to_matrix(poses[index, 3:])
+            matrix = np.eye(4)
+            matrix[:3, :3] = rotation
+            matrix[:3, 3] = poses[index, :3] - rotation @ self.centers[name]
+            raw[name] = matrix
+        from . import ct_pin
+
+        previous = ct_pin.applied()
+        correction = ct_pin.solver_correction(scene, raw)  # a pinned point stays put on screen
+        corrected = not np.allclose(correction, np.eye(4))
+        if corrected or not np.allclose(previous, np.eye(4)):
+            for name in self.fixed:  # fixed bones are not solved; they still move with the view
+                obj = bones.get(name)
+                start = self.start_matrices.get(name)
+                if obj is not None and start is not None:
+                    obj.matrix_world = _to_blender_matrix(correction @ _np_matrix(start))
         for index, name in enumerate(self.order):
             if name in self.fixed:
                 continue
@@ -1848,10 +1870,7 @@ class SolverLink:
             if name == self.handle:
                 written[name] = obj.matrix_world.copy()  # the user holds this bone; the solver follows it
                 continue
-            rotation = quat_to_matrix(poses[index, 3:])
-            matrix = np.eye(4)
-            matrix[:3, :3] = rotation
-            matrix[:3, 3] = poses[index, :3] - rotation @ self.centers[name]
+            matrix = correction @ raw[name] if corrected else raw[name]
             blender_matrix = _to_blender_matrix(matrix)
             obj.matrix_world = blender_matrix
             written[name] = blender_matrix
@@ -2086,6 +2105,9 @@ def start_solver(scene):
     _last_exit = None
     if not contact_pairs(scene):
         raise ValueError("No contact pairs; run Precompute Collision Fields first")
+    from . import ct_pin
+
+    ct_pin.solver_started(scene)  # the pose on screen (pin correction included) is the solver's start
     _link = SolverLink(scene)
     if not bpy.app.timers.is_registered(_tick):
         bpy.app.timers.register(_tick, first_interval=TICK, persistent=False)
@@ -2104,6 +2126,9 @@ def stop_solver(restore=False):
     if restore:
         current.restore()
         clear_disc_deformation()
+        from . import ct_pin
+
+        ct_pin.solver_restored(bpy.context.scene)
 
 
 # ---------------------------------------------------------------- operators

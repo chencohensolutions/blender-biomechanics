@@ -43,9 +43,11 @@ def save_pose(scene, name):
     name = name.strip()
     if not name:
         raise ValueError("Give the pose a name")
+    from . import ct_pin
+
     count = 0
     for obj in _objects():
-        obj[PREFIX + name] = [value for row in obj.matrix_world for value in row]
+        obj[PREFIX + name] = [value for row in ct_pin.raw_matrix(obj) for value in row]  # without a pin's view correction
         count += 1
     names = pose_names(scene)
     if name not in names:
@@ -114,6 +116,9 @@ def load_pose(scene, name):
             obj.matrix_world = matrix
             count += 1
     carry_passengers(scene)
+    from . import ct_pin
+
+    ct_pin.after_raw_write(scene)
     return count
 
 
@@ -155,6 +160,9 @@ def _pose_pick(scene, context):
 def _update_blend(scene, context):
     if scene.biomechanics_pose_a and scene.biomechanics_pose_b:
         blend_poses(scene, scene.biomechanics_pose_a, scene.biomechanics_pose_b, scene.biomechanics_pose_blend)
+        from . import ct_pin
+
+        ct_pin.after_raw_write(scene)
 
 
 class BIOMECHANICS_OT_save_pose(bpy.types.Operator):
@@ -300,6 +308,9 @@ def draw_poses(layout, context):
     row = anim.row(align=True)
     row.operator(BIOMECHANICS_OT_animate_to_pose.bl_idname, text=f"Animate from {scene.biomechanics_anim_start or 'Scan'} to this pose", icon="ANIM")
     row.operator(BIOMECHANICS_OT_clear_animation.bl_idname, text="", icon="X")
+    from . import ct_pin
+
+    ct_pin.draw(anim, scene)
     from . import ct_strain_view
 
     ct_strain_view.draw(box, scene)
@@ -323,6 +334,9 @@ def register():
 
     ct_fabric.register()
     ct_rotation_view.register()
+    from . import ct_pin
+
+    ct_pin.register()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     scene = bpy.types.Scene
@@ -345,6 +359,9 @@ def unregister():
 
     ct_fabric.unregister()
     ct_rotation_view.unregister()
+    from . import ct_pin
+
+    ct_pin.unregister()
     for name in PROPERTIES:
         if hasattr(bpy.types.Scene, name):
             delattr(bpy.types.Scene, name)
