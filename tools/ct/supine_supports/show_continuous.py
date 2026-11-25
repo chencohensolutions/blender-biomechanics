@@ -38,6 +38,7 @@ mat.diffuse_color = (0.30, 0.62, 0.85, 1.0)
 me.materials.append(mat)
 ob = bpy.data.objects.new("continuous support (" + short + ")", me)
 coll.objects.link(ob)
+ob["support_bed_y"] = bed  # ct_support_hover reads heights against this
 lc = bpy.context.view_layer.layer_collection.children.get("printed supports: " + short)
 if lc:
     lc.hide_viewport = True
