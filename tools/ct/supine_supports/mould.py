@@ -78,20 +78,27 @@ def skin_points(body, prob):
     # legs: posterior line of femur / tibia + soft tissue, round across
     trunk_low = skin[:, 2].min()
     for side in ("left", "right"):
-        for bone, piece, r, thick0, thick1 in ((f"femur_{side}", f"thigh_{side}", 0.07, 0.020, 0.070),
-                                                (f"tibia_{side}", f"calf_{side}", 0.05, 0.025, 0.065)):
-            v = body.world[bone]
-            lo, hi = v[:, 2].min(), v[:, 2].max()
-            for z in np.arange(lo + 0.01, hi - 0.01, CELL):
-                if bone.startswith("femur") and z > trunk_low - 0.005:
-                    continue  # the CT covers the top of the thigh
-                sel = np.abs(v[:, 2] - z) < 0.008
-                if sel.sum() < 3:
-                    continue
-                p = v[sel][np.argmax(v[sel, 1])].copy()
-                p[1] += thick0 + (thick1 - thick0) * (z - lo) / (hi - lo)
-                for q in ring(p, np.arange(-0.04, 0.041, CELL), r):
-                    pts.append((bone, q, CELL * CELL, piece))
+        # thigh: the scanned femur shaft has too few vertices to trace, so follow the hip-knee axis;
+        # axis to back skin is ~50 mm behind the knee and ~90 mm at the top (measured on the CT edge)
+        hip = body.joint[body.seg_index[f"thigh_{side}"]]
+        knee = body.joint[body.seg_index[f"shank_{side}"]]
+        for z in np.arange(knee[2] + 0.01, min(hip[2], trunk_low - 0.005), CELL):
+            t = (z - knee[2]) / (hip[2] - knee[2])
+            p = knee + t * (hip - knee)
+            p[1] += 0.050 + 0.040 * t
+            for q in ring(p, np.arange(-0.06, 0.061, CELL), 0.08):
+                pts.append((f"femur_{side}", q, CELL * CELL, f"thigh_{side}"))
+        bone, piece, r, thick0, thick1 = f"tibia_{side}", f"calf_{side}", 0.05, 0.025, 0.065
+        v = body.world[bone]
+        lo, hi = v[:, 2].min(), v[:, 2].max()
+        for z in np.arange(lo + 0.01, hi - 0.01, CELL):
+            sel = np.abs(v[:, 2] - z) < 0.008
+            if sel.sum() < 3:
+                continue
+            p = v[sel][np.argmax(v[sel, 1])].copy()
+            p[1] += thick0 + (thick1 - thick0) * (z - lo) / (hi - lo)
+            for q in ring(p, np.arange(-0.04, 0.041, CELL), r):
+                pts.append((bone, q, CELL * CELL, piece))
         v = body.world[f"foot_{side}"]
         heel = v[v[:, 1] > v[:, 1].max() - 0.012].copy()
         heel[:, 1] += 0.012
@@ -202,6 +209,15 @@ def main(argv):
     top_loaded = tgt[:, 1] - lift  # skin (= lattice top under load) in the target
     height_free = BED_Y - top_loaded + squash  # bed to the unloaded lattice top
     shell = height_free - lattice  # rigid printed part under the lattice
+    if "--surface" in argv:
+        # check a smoothed continuous surface (continuous_surface.py) instead of the raw heights
+        g = np.load(argv[argv.index("--surface") + 1])
+        ii = np.clip(np.round((tgt[:, 0] - g["gx"][0]) / (g["gx"][1] - g["gx"][0])).astype(int), 0, len(g["gx"]) - 1)
+        jj = np.clip(np.round((tgt[:, 2] - g["gz"][0]) / (g["gz"][1] - g["gz"][0])).astype(int), 0, len(g["gz"]) - 1)
+        hs = g["height"][ii, jj]
+        hs = np.where(np.isfinite(hs), hs, height_free)
+        squash = hs - (BED_Y - top_loaded)  # negative = a gap under that bit of skin in the target
+        height_free = hs
     k_point = E * np.array([s.area for s in prob.spots]) / lattice
     # forward check with every point a one-sided spring on its own surface
     sol = {"lift_mm": lift * 1000, "supports": []}
@@ -226,6 +242,11 @@ def main(argv):
         mats[str(scale)] = np.array([m.get(n, np.full((4, 4), np.nan)) for n in body.names])
         print(f"stiffness x{scale}: joint err max {rep['joint_err_max_deg']} rms {rep['joint_err_rms_deg']} deg, "
               f"vertebra err mean {rep['vertebra_err_mean_mm']} max {rep['vertebra_err_max_mm']} mm, worst {rep['worst'][:3]}")
+    if "--surface" in argv:
+        json.dump(checks, open(os.path.join(out_dir, "continuous_check.json"), "w"), indent=1)
+        np.savez(os.path.join(out_dir, "continuous_check.npz"), names=np.array(body.names),
+                 target=np.array([fw.bone_t.get(n, np.full((4, 4), np.nan)) for n in body.names]), **{f"mats_{k}": v for k, v in mats.items()})
+        return
     # pieces -> STL (heightfield over x, z; y up from the bed)
     out_pieces = []
     for piece in sorted(set(pieces)):
