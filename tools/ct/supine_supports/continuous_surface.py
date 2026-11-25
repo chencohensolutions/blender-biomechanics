@@ -33,7 +33,10 @@ def main(argv):
     smooth = opt("--smooth-mm", 8.0) / 1000
     tile = opt("--tile-mm", 250.0) / 1000
     d = np.load(os.path.join(out_dir, "mould.npz"))
-    pts, h = d["points"], d["height"]
+    pts, h, force = d["points"], d["height"], d["force"]
+    if "strip" in d["pieces"]:  # a single strip (mould.py --strip-mm): the legs lie on the bed, not on the print
+        keep = d["pieces"] == "strip"
+        pts, h, force = pts[keep], h[keep], force[keep]
     xz = pts[:, [0, 2]]
     pad = 0.03
     gx = np.arange(xz[:, 0].min() - pad, xz[:, 0].max() + pad, cell)
@@ -67,7 +70,7 @@ def main(argv):
     ii = np.clip(np.round((xz[:, 0] - gx[0]) / cell).astype(int), 0, len(gx) - 1)
     jj = np.clip(np.round((xz[:, 1] - gz[0]) / cell).astype(int), 0, len(gz) - 1)
     diff = (Hs[ii, jj] - h) * 1000
-    loaded = d["force"] > 0.05
+    loaded = force > 0.05
     print("surface vs checked heights: rms %.1f mm, max %.1f mm (loaded spots: rms %.1f, max %.1f)" % (
         np.sqrt(np.nanmean(diff ** 2)), np.nanmax(np.abs(diff)), np.sqrt(np.nanmean(diff[loaded] ** 2)), np.nanmax(np.abs(diff[loaded]))))
     os.makedirs(os.path.join(out_dir, "stl"), exist_ok=True)

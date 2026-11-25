@@ -184,8 +184,22 @@ def main(argv):
     body = Body(rig, ct, weight)
     prob = Problem(body, ct, pose, lateral=False, reg=opt("--reg", 0.02))
     cand = skin_points(body, prob)
+    strip_w = opt("--strip-mm", 0.0) / 1000
+    if strip_w > 0:
+        # one strip under the spine, following its line seen from above (sacrum .. head); the legs
+        # lie on the bed itself (their points stay as contacts, but against the bed, not the print)
+        line = sorted((body.centroid[n][2], body.centroid[n][0]) for n in body.names if n.startswith("vertebrae_") or n in ("sacrum", "skull"))
+        lz, lx = np.array([v[0] for v in line]), np.array([v[1] for v in line])
+        kept = []
+        for bone, p, area, piece in cand:
+            if piece.startswith(("thigh", "calf")):
+                kept.append((bone, p, area, "bed_leg"))
+            elif abs(p[0] - np.interp(p[2], lz, lx)) <= strip_w / 2:
+                kept.append((bone, p, area, "strip"))
+        cand = kept
     prob.spots = [Spot(f"{piece} {i}", bone, p, UP, area, "mould") for i, (bone, p, area, piece) in enumerate(cand)]
     pieces = [c[3] for c in cand]
+    on_print = np.array([p != "bed_leg" for p in pieces])
     print(f"{pose}: {len(cand)} contact points")
     # spread the load with a pressure cap (comfort): bounded least squares instead of plain NNLS
     from scipy.optimize import lsq_linear
@@ -203,9 +217,9 @@ def main(argv):
     # target skin positions on the bed; lift so the thinnest spot keeps the base thickness
     tgt = np.array([apply(prob.target[s.bone], s.point) for s in prob.spots])
     pressure = f / np.array([s.area for s in prob.spots])  # Pa
-    E = max(pressure.max(), 1.0) * lattice / max_squash  # lattice modulus for max squash
+    E = max(pressure[on_print].max(), 1.0) * lattice / max_squash  # lattice modulus for max squash
     squash = pressure * lattice / E
-    lift = (tgt[:, 1] - squash).max() - (BED_Y - base - lattice)
+    lift = (tgt[on_print, 1] - squash[on_print]).max() - (BED_Y - base - lattice)
     top_loaded = tgt[:, 1] - lift  # skin (= lattice top under load) in the target
     height_free = BED_Y - top_loaded + squash  # bed to the unloaded lattice top
     shell = height_free - lattice  # rigid printed part under the lattice
@@ -229,7 +243,15 @@ def main(argv):
         locs.append(apply(np.linalg.inv(fw.seg_t[sg]) @ fw.bone_t[s.bone], s.point[None])[0])
     tw = tgt.copy()
     tw[:, 1] -= lift
-    fw.supports.append((np.array(segs), np.array(locs), UP, k_point, squash, tw, "mould"))
+    segs, locs = np.array(segs), np.array(locs)
+    fw.supports.append((segs[on_print], locs[on_print], UP, k_point[on_print], squash[on_print], tw[on_print], "mould"))
+    if (~on_print).any():
+        from forward_check import PAD_MODULUS, PAD_THICK
+
+        areas_all = np.array([s.area for s in prob.spots])
+        fw.bed_seg = np.concatenate([fw.bed_seg, segs[~on_print]])
+        fw.bed_pts = np.concatenate([fw.bed_pts, locs[~on_print]])
+        fw.bed_k = np.concatenate([fw.bed_k, PAD_MODULUS * areas_all[~on_print] / PAD_THICK])
     checks = {}
     mats = {}
     for scale in scales:
@@ -251,6 +273,8 @@ def main(argv):
     out_pieces = []
     for piece in sorted(set(pieces)):
         idx = np.array([i for i, p in enumerate(pieces) if p == piece])
+        if piece == "bed_leg":
+            continue
         if f[idx].sum() < 0.5 * G:
             print(f"  {piece}: carries under 0.5 kg, left out")
             continue
