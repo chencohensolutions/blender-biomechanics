@@ -198,8 +198,20 @@ class Problem:
             w.append(m)
         self.place = kabsch(np.array(src), np.array(dst), np.array(w))
         self.target = {n: self.place @ tgt[n] for n in b.names}
+        self.gvec = np.array([0.0, G, 0.0])  # lying on the back: gravity points posterior
+        self.update_joints()
+        spots, skin, skin_owner = back_spots(b, ct)
+        spots += limb_spots(b)
+        if lateral:
+            spots += lateral_spots(b, skin)
+        self.spots = spots
+        self.skin = skin
+        self.skin_owner = skin_owner
+
+    def update_joints(self):
+        """Joint centres and rotations of self.target (call again after changing the target)."""
+        b = self.body
         self.seg_target = np.array([self.target[bones[0]] for _, _, _, bones in b.tree])
-        # joint centres and rotations in the target
         self.p_target = np.zeros_like(b.joint)
         self.theta = np.zeros_like(b.joint)
         for i in range(len(b.tree)):
@@ -210,13 +222,7 @@ class Problem:
             self.p_target[i] = apply(P, b.joint[i])  # the joint centre rides on the parent
             rel = np.linalg.inv(P) @ self.seg_target[i]
             self.theta[i] = Rotation.from_matrix(rel[:3, :3]).as_rotvec()
-        spots, skin, skin_owner = back_spots(b, ct)
-        spots += limb_spots(b)
-        if lateral:
-            spots += lateral_spots(b, skin)
-        self.spots = spots
-        self.skin = skin
-        self.skin_owner = skin_owner
+        self.__dict__.pop("_systems", None)
 
     def share(self, bone, j):
         return sum(w * self.body.inside[j, s] for s, w in self.body.bone_share[bone])
@@ -225,7 +231,7 @@ class Problem:
         b = self.body
         n_seg = len(b.tree)
         rows, rhs, wts, tags = [], [], [], []
-        gvec = np.array([0.0, G, 0.0])
+        gvec = self.gvec
         spot_pts = [apply(self.target[s.bone], s.point) for s in self.spots]
         spot_dir = [self.target[s.bone][:3, :3] @ s.normal if s.kind == "never" else s.normal for s in self.spots]
         load_pts = [apply(self.target[bone], c) for c, m, sh, bone in b.loads]

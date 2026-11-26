@@ -195,7 +195,7 @@ class Forward:
                 k = k * np.array([1.0, 0.0, 0.0])  # spread/turn held, their springs do no work
             e += 0.5 * np.sum(k * theta[i] ** 2)
         for s, p, m in self.loads:
-            e -= m * G * apply(T[s], p[None])[0, 1]
+            e -= m * (self.prob.gvec @ apply(T[s], p[None])[0])
         # friction on the bed: sliding sideways / along the bed and turning about the vertical
         root = dict(((a, v) for (i, a), v in zip(self.free, q) if i == "root"))
         e += 0.5 * FRICTION_SLIDE * (root[3] ** 2 + root[5] ** 2) + 0.5 * FRICTION_TURN * root[1] ** 2
