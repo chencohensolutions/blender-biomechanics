@@ -151,8 +151,14 @@ class OutOfRangeFallbackTest(unittest.TestCase):
 class PackageTest(unittest.TestCase):
     def setUp(self):
         self.package = os.environ.get("BIOMECHANICS_CHAIN_PACKAGE", DEFAULT_PACKAGE)
-        if not os.path.exists(os.path.join(self.package, "chain.json")):
+        chain = os.path.join(self.package, "chain.json")
+        if not os.path.exists(chain):
             self.skipTest("chain package not available")
+        try:  # an online-only Google Drive file can be listed but time out when read
+            with open(chain, "rb") as handle:
+                handle.read(1)
+        except OSError as error:
+            self.skipTest(f"chain package not readable: {error}")
         self.chain_package = load_addon_module("chain_package")
 
     def test_matches_numpy_solver_on_the_exported_chain(self):
