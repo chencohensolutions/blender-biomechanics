@@ -13,6 +13,8 @@ costovertebral joint where it is:
   Re-seat Ribs           puts the head of every selected rib (all ribs if none selected) back where
                          its vertebra holds it, keeping the rib's swing: the head is treated as
                          rigidly attached to the vertebra it articulates with.
+  Ribs to Scan           turns every selected rib (all ribs if none selected) back to how it sat on
+                         its own vertebra in the scan, wherever that vertebra is now.
   Ribs follow vertebra   while on, a vertebra you move by hand (G / R) takes its two ribs and
                          their cartilage with it. Off while the solver runs; pose loads are ignored.
   Keep ribs on joint     while on, a rib you rotate with Blender's own R (also R R trackball)
@@ -532,6 +534,59 @@ class BIOMECHANICS_OT_ct_reseat_ribs(bpy.types.Operator):
         return {"FINISHED"}
 
 
+# ---------------------------------------------------------------- ribs to scan
+
+
+def ribs_to_scan(ribs=None):
+    """Put each rib (and its cartilage) where it sat on its own vertebra in the scan, carried by
+    that vertebra's current pose: rib = (vertebra now) @ inv(vertebra scan) @ (rib scan). Ribs 2-9
+    also touch the vertebra above; the rib's own level (rib n on T n) is the reference.
+    Vertebrae are not moved. Returns {rib: head of the move in mm}."""
+    units = None
+    moved = {}
+    for obj in bpy.data.objects:
+        m = RIB_RE.match(obj.name)
+        if m is None or obj.type != "MESH" or (ribs is not None and obj.name not in ribs):
+            continue
+        vert = bpy.data.objects.get(f"vertebrae_T{m.group(2)}")
+        if vert is None:
+            continue
+        Dv = _delta(vert)
+        before = np.array(obj.matrix_world, dtype=np.float64)
+        target = Dv @ np.asarray(ct_rig.neutral_matrix(obj), dtype=np.float64)
+        obj.matrix_world = Matrix(target.tolist())
+        cart = _cartilage_of(obj.name)
+        if cart is not None:
+            cart.matrix_world = Matrix((Dv @ np.asarray(ct_rig.neutral_matrix(cart), dtype=np.float64)).tolist())
+        if units is None:
+            units = ct_rig._units(bpy.context.scene)
+        moved[obj.name] = float(np.linalg.norm(target[:3, 3] - before[:3, 3]) * units)
+    bpy.context.view_layer.update()
+    _rib_cache()  # Keep ribs on joint: the new pose is the one to hold, not a jump to undo
+    return moved
+
+
+class BIOMECHANICS_OT_ct_ribs_to_scan(bpy.types.Operator):
+    """Turn each selected rib (all ribs if none selected) back to how it sat on its own vertebra in the scan, wherever that vertebra is now; vertebrae stay put"""
+
+    bl_idname = "biomechanics.ct_ribs_to_scan"
+    bl_label = "Ribs to Scan"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return ct_rig.is_ct_scene(context.scene) and not ct_rig.solver_running()
+
+    def execute(self, context):
+        selected = [o.name for o in context.selected_objects if is_rib(o)]
+        moved = ribs_to_scan(selected or None)
+        if not moved:
+            self.report({"WARNING"}, "no rib with its vertebra found")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{len(moved)} ribs set to their scan pose on their vertebra")
+        return {"FINISHED"}
+
+
 # ---------------------------------------------------------------- symmetric joints
 
 
@@ -753,6 +808,7 @@ def draw_rib_tools(layout, context):
     row = box.row(align=True)
     row.operator("biomechanics.ct_swing_rib", icon="DRIVER_ROTATIONAL_DIFFERENCE")
     row.operator("biomechanics.ct_reseat_ribs", icon="SNAP_ON")
+    box.operator("biomechanics.ct_ribs_to_scan", icon="LOOP_BACK")
     box.operator("biomechanics.ct_symmetric_rib_joints", icon="MOD_MIRROR")
     box.prop(context.scene, "biomechanics_ribs_follow")
     box.prop(context.scene, "biomechanics_ribs_keep_joint")
@@ -765,7 +821,7 @@ def draw_rib_tools(layout, context):
     box.operator("biomechanics.ct_align_ribs", icon="MOD_MIRROR")
 
 
-CLASSES = (BIOMECHANICS_OT_ct_swing_rib, BIOMECHANICS_OT_ct_reseat_ribs, BIOMECHANICS_OT_ct_symmetric_rib_joints)
+CLASSES = (BIOMECHANICS_OT_ct_swing_rib, BIOMECHANICS_OT_ct_reseat_ribs, BIOMECHANICS_OT_ct_ribs_to_scan, BIOMECHANICS_OT_ct_symmetric_rib_joints)
 
 
 def register():
