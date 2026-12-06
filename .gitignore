@@ -13,3 +13,7 @@ biomechanics_training/
 **/model/*.data
 tools/.reload_request
 biomechanics_cache/
+
+.DS_Store
+.claude/worktrees/
+renders/
