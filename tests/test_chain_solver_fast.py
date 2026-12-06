@@ -6,6 +6,7 @@ The package test uses the exported chain package in the Google Drive cache when 
 exists (set BIOMECHANICS_CHAIN_PACKAGE to point elsewhere) and is skipped otherwise.
 """
 
+import glob
 import os
 import sys
 import time
@@ -26,9 +27,10 @@ except ImportError:  # pragma: no cover
     fast = None
 
 IDENTITY = np.array([1.0, 0.0, 0.0, 0.0])
-DEFAULT_PACKAGE = (
-    "/Users/hencohen/Library/CloudStorage/GoogleDrive-ACCOUNT/My Drive/spine/biomechanics_cache/chain_package"
+_SPINE = os.environ.get("SPINE_DRIVE") or next(
+    iter(sorted(glob.glob(os.path.expanduser("~/Library/CloudStorage/GoogleDrive-*/My Drive/spine")))), ""
 )
+DEFAULT_PACKAGE = os.path.join(_SPINE, "biomechanics_cache", "chain_package")
 
 
 def _box_field(half):

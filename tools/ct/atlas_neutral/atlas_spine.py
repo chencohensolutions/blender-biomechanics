@@ -3,7 +3,10 @@ from scipy.spatial import cKDTree
 sys.path.insert(0,'tools')
 from _addon_import import load_addon_module
 S=sys.argv[1]; MODE=sys.argv[2]
-A='/Users/hencohen/Library/CloudStorage/GoogleDrive-ACCOUNT/My Drive/spine/segmentation/atlas/meshes'
+import os, glob
+# The Google Drive "spine" folder: $SPINE_DRIVE, else the first Google Drive account under ~/Library/CloudStorage.
+SPINE = os.environ.get('SPINE_DRIVE') or next(iter(sorted(glob.glob(os.path.expanduser('~/Library/CloudStorage/GoogleDrive-*/My Drive/spine')))), '')
+A = SPINE + '/segmentation/atlas/meshes'
 idx=json.load(open(A+'/index.json'))
 fit=json.load(open('biomechanics_cache/atlas_fit_zanatomy/atlas_fit.json'))
 M=np.array(fit['matrix_atlas_to_ct']).reshape(4,4)
