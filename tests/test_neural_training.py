@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,6 +29,7 @@ class NeuralTrainingHelpersTests(unittest.TestCase):
             self.assertEqual(status["state"], "unknown")
             self.assertIn("Could not read training status", status["error"])
 
+    @unittest.skipUnless(os.name == "nt", "build_command produces a Windows (powershell.exe) command line")
     def test_build_command_preserves_paths_with_spaces(self):
         command = NEURAL_TRAINING.build_command(
             Path(r"C:\Training Runs\sacrum L5"),
@@ -89,7 +91,8 @@ class NeuralTrainingHelpersTests(unittest.TestCase):
 
     def test_migrates_complete_legacy_bundle_to_its_pair_package(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            # Resolved, like the helper's own paths (macOS temp dirs sit behind a /private symlink).
+            root = Path(directory).resolve()
             legacy_model = root / "model"
             legacy_model.mkdir()
             manifest = {

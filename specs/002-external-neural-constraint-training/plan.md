@@ -1,4 +1,12 @@
-## Plan: External Neural Constraint Training
+# Implementation Plan: External Neural Constraint Training
+
+**Feature**: `002-external-neural-constraint-training` | **Created**: 2026-08-16 | **Spec**: [spec.md](spec.md) | **Tasks**: [tasks.md](tasks.md)
+
+**Status**: Mostly implemented; four tasks partial and the Blender runtime verification open, see [tasks.md](tasks.md)
+
+This is the original technical plan, moved from `.github/prompts/` without edits to its steps. Its file paths (`c:/src/...`) are from the Windows checkout where it was written. Requirements (FR-xxx) are in `spec.md`; tasks and their state in `tasks.md`. Constitution: [.specify/memory/constitution.md](../../.specify/memory/constitution.md).
+
+## Summary
 
 Build a hybrid L5/sacrum constraint system in which interactive Blender only exports geometry and runs a small ONNX model, background Blender produces authoritative geometric labels, and ordinary Python/PyTorch performs all neural-network training. Replace discrete nearest-sample snapping with continuous, path-conservative inference over a ±10 mm/±10° domain, using a 50 mm joint radius and a 0.5 mm combined pose-distance target. Preserve format-v1 discrete training as a fallback until the neural path passes holdout and Blender runtime validation.
 

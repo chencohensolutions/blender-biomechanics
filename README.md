@@ -19,7 +19,7 @@ A Blender add-on (Python) that simulates the human spine, with a medical-imaging
 - **Chain solver, recorded:** whole trunk on the femurs, 22 bodies, 540 constraints, 449 muscle strings, about
   120 ms per solve.
 - **Distance fields, recorded on L5:** 99.8% sign agreement with ray parity, 0.46 mm maximum distance error.
-- **Tests:** 89 unit tests for the bpy-free modules, all passing (checked Nov 12, 2026, Python 3.13). No CI.
+- **Tests:** 89 unit tests for the bpy-free modules, all passing (checked Nov 12, 2026, Python 3.13). CI runs them on every push and pull request.
 
 The CT, solver and distance-field numbers are recorded in this repository's own docs. The scan is not in the
 repository, so they cannot be re-measured from it.
@@ -84,6 +84,57 @@ python -m unittest discover -s tests        # 89 tests, under a second, no Blend
 
 Blender runtime and UI changes are checked by hand with the checklist in
 [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md).
+
+## Contracts
+
+The neural pipeline exchanges three versioned artifacts between Blender and plain Python:
+package v2, dataset row v1, and model manifest v1. `biomechanics_addon/schemas.py` (no
+`bpy`) defines them with builders and validators. `schemas/` holds the same contracts as
+JSON Schema (draft 2020-12), so tools in any language can check an artifact:
+
+- `schemas/package.v2.schema.json`
+- `schemas/dataset-row.v1.schema.json`
+- `schemas/model-manifest.v1.schema.json`
+
+The JSON files are generated from `schemas.py`, never edited by hand:
+
+```sh
+python tools/export_json_schemas.py          # regenerate after changing schemas.py
+python tools/export_json_schemas.py --check  # fail if schemas/ is out of date (CI runs this)
+```
+
+`tests/test_json_schemas.py` checks that the Python validators and the JSON Schemas give the
+same verdict on valid and invalid fixtures. Rules JSON Schema cannot express (fixed and
+moving objects must differ, fingerprint/scale/transform compatibility) are listed in each
+schema's `description`; for those the Python validator is authoritative.
+
+Host tests (no Blender) run with:
+
+```sh
+python -m pip install -r requirements-dev.txt
+python -m pytest -m "not blender"
+```
+
+`.github/workflows/ci.yml` runs the same tests, `compileall`, and the schema check on every
+push and pull request.
+
+## Spec-driven workflow
+
+Features are specified with [Spec Kit](https://github.com/github/spec-kit) under `specs/`:
+
+- `specs/NNN-name/spec.md`: what and why: user stories, `FR-xxx` requirements, and
+  Given/When/Then acceptance scenarios.
+- `specs/NNN-name/plan.md`: how: the technical phases.
+- `specs/NNN-name/tasks.md`: checkbox tasks that cite `FR-xxx`; a task is checked only
+  when the code does it.
+- `.specify/memory/constitution.md`: the project rules every plan is checked against,
+  taken from [AGENTS.md](AGENTS.md) and [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md).
+
+Current features: [001 bounded movement training](specs/001-bounded-movement-training/spec.md)
+(not implemented as written) and
+[002 external neural constraint training](specs/002-external-neural-constraint-training/spec.md).
+The `/speckit-*` skills in `.claude/skills/` (`specify`, `plan`, `tasks`, `implement`,
+`analyze`) drive the same flow for new features.
 
 ## Status
 

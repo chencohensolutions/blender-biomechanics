@@ -1,0 +1,24 @@
+#!/bin/sh
+# Runs scripts/check.sh, the same checks as CI, before a push that updates main. Turned on per clone with
+#   git config core.hooksPath .githooks
+# git push --no-verify skips it.
+set -eu
+zero=0000000000000000000000000000000000000000
+pushing=
+while read -r _local_ref local_sha remote_ref _remote_sha; do
+    if [ "$remote_ref" = refs/heads/main ] && [ "$local_sha" != "$zero" ]; then
+        pushing=$local_sha
+    fi
+done
+[ -z "$pushing" ] && exit 0
+
+# The checks run on this checkout, so it must be exactly what is pushed.
+if [ "$(git rev-parse HEAD)" != "$pushing" ]; then
+    echo "pre-push: main is pushed from another commit than this checkout's. Check out what you push, or git push --no-verify." >&2
+    exit 1
+fi
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+    echo "pre-push: uncommitted changes would be checked instead of what is pushed. Commit them first, or git push --no-verify." >&2
+    exit 1
+fi
+exec "$(git rev-parse --show-toplevel)/scripts/check.sh"

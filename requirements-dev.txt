@@ -1,0 +1,9 @@
+# Host-Python test dependencies (no Blender, no torch). Used by CI and local runs:
+#     python -m pip install -r requirements-dev.txt
+#     python -m pytest -m "not blender"
+#
+# numpy matches requirements-neural.txt; the bpy-free add-on modules under test use it.
+numpy==2.5.2
+pytest==9.1.1
+# tests/test_json_schemas.py checks schemas/*.schema.json against the Python validators.
+jsonschema==4.26.0

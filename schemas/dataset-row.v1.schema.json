@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chencohensolutions/blender-biomechanics/schemas/dataset-row.v1.schema.json",
+  "title": "Dataset row v1",
+  "description": "One labeled local 6-DOF pose. Generated from biomechanics_addon/schemas.py by tools/export_json_schemas.py; do not edit by hand. Writer-only rule (build_dataset_row): clearance_mm is non-negative when valid is true. Translation in millimeters, Euler XYZ rotation in degrees.",
+  "type": "object",
+  "required": [
+    "dataset_version",
+    "pose_id",
+    "translation_mm",
+    "rotation_degrees",
+    "valid",
+    "clearance_mm",
+    "overlap_pairs",
+    "label_source",
+    "split",
+    "group_id"
+  ],
+  "properties": {
+    "dataset_version": {
+      "const": 1
+    },
+    "pose_id": {
+      "type": "string"
+    },
+    "translation_mm": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "Neutral-local translation [x, y, z] in millimeters."
+    },
+    "rotation_degrees": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "Neutral-local Euler XYZ rotation in degrees."
+    },
+    "valid": {
+      "type": "boolean"
+    },
+    "clearance_mm": {
+      "type": "number",
+      "description": "Non-overlap clearance in millimeters."
+    },
+    "overlap_pairs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "label_source": {
+      "enum": [
+        "proxy",
+        "full_mesh"
+      ]
+    },
+    "split": {
+      "enum": [
+        "train",
+        "validation",
+        "holdout"
+      ]
+    },
+    "group_id": {
+      "type": "string",
+      "description": "Leakage-safe split group."
+    }
+  }
+}
