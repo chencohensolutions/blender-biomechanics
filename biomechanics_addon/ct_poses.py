@@ -9,6 +9,7 @@ it does not pull the bones away while you look.
 import json
 
 import bpy  # pyright: ignore[reportMissingImports]
+import numpy as np
 from mathutils import Matrix  # pyright: ignore[reportMissingImports]
 
 PREFIX = "biomechanics_pose:"
@@ -70,11 +71,12 @@ def _neutral(obj):
     return Matrix(ct_rig.neutral_matrix(obj).tolist())
 
 
-def carry_passengers(scene):
+def carry_passengers(scene, refresh=True):
     """Bring the discs and costal cartilage along with the bones they sit on.
 
     A disc takes the average motion of the two vertebrae it joins; a cartilage follows its leader
     rigidly (as the solver's 60 Hz writer does). The disc deform keys go back to rest.
+    `refresh=False` leaves the strain colours and the fabric alone (for a run of keyframes).
     """
     from . import ct_rig
 
@@ -98,6 +100,8 @@ def carry_passengers(scene):
         if follower_obj is not None and leader_obj is not None:
             follower_obj.matrix_world = delta(leader_obj) @ _neutral(follower_obj)
     ct_rig.clear_disc_deformation()
+    if not refresh:
+        return
     from . import ct_strain_view
 
     ct_strain_view.refresh(scene)
@@ -220,10 +224,131 @@ class BIOMECHANICS_OT_delete_pose(bpy.types.Operator):
 ANIM_TARGET = "Animation target"
 
 
+SEQUENCE = "biomechanics_sequence_range"  # scene: [first, last] frame of the one-vertebra-at-a-time animation
+
+
 def clear_animation():
     for obj in _objects():
         if obj.animation_data is not None:
             obj.animation_data_clear()
+    scene = bpy.context.scene
+    if scene is not None:
+        _forget_sequence(scene)
+
+
+def _curves(obj):
+    from . import ct_motion_heat
+
+    action = obj.animation_data.action if obj.animation_data is not None else None
+    return ct_motion_heat._fcurves(action, obj) if action is not None else []
+
+
+def _forget_sequence(scene):
+    """Take the sequence's markers away and forget its frame range. Returns the range it had."""
+    span = list(scene.get(SEQUENCE, []))
+    if len(span) == 2:
+        for marker in [m for m in scene.timeline_markers if span[0] <= m.frame <= span[1]]:
+            scene.timeline_markers.remove(marker)
+    if SEQUENCE in scene:
+        del scene[SEQUENCE]
+    return span
+
+
+def clear_sequence(scene):
+    """Remove the one-vertebra-at-a-time keyframes and markers; any other animation stays."""
+    span = _forget_sequence(scene)
+    if len(span) != 2:
+        return
+    for obj in _objects():
+        for curve in _curves(obj):
+            points = curve.keyframe_points
+            for index in range(len(points) - 1, -1, -1):
+                if span[0] - 0.5 <= points[index].co[0] <= span[1] + 0.5:
+                    points.remove(points[index], fast=True)
+            curve.update()
+
+
+def _last_key():
+    last = 0.0
+    for obj in _objects():
+        for curve in _curves(obj):
+            if len(curve.keyframe_points):
+                last = max(last, curve.range()[1])
+    return int(round(last))
+
+
+def animate_sequence(scene, start, target, seconds_each=1.0, pause=0.25, key_every=3):
+    """Keyframe the move from pose `start` to pose `target` one vertebra at a time, sacrum first, up to the skull.
+
+    In its pass a vertebra (with what hangs on it: its ribs; the legs with the sacrum; the sternum,
+    shoulders and arms with the sternum's vertebra) moves against the vertebra below, from where it
+    sits in `start` to where it sits in `target`; everything above rides along and everything below
+    is already in place. The keys go after any animation that is already there (the next round
+    hundred), each pass gets a timeline marker with the degrees its joint turns, and the timeline is
+    set to the new frames. Returns (first frame, last frame, [(bone, first frame, degrees)])."""
+    from . import ct_movement, ct_rig, movement_math as mm
+
+    rig = ct_movement.static(scene)["rig"]
+    pose_a, pose_b = ct_movement.pose_matrices(start), ct_movement.pose_matrices(target)
+    spine, pass_of = mm.pass_order(rig)
+    if not spine:
+        raise ValueError("no spine bones in the rig")
+    missing = [n for n in rig.names if n not in pose_a or n not in pose_b]
+    if missing:
+        raise ValueError(f"pose '{start}' or '{target}' does not cover {missing[0]} (+{len(missing) - 1} more)")
+    turns = mm.pass_turns(rig, pose_a, pose_b, spine)
+    fps = scene.render.fps / max(scene.render.fps_base, 1e-6)
+    move = max(2, int(round(seconds_each * fps)))
+    hold = max(0, int(round(pause * fps)))
+
+    clear_sequence(scene)
+    last_key = _last_key()
+    first = 1 if last_key < 1 else (last_key // 100 + 1) * 100 + 1
+    objects = {obj.name: obj for obj in _objects()}
+    for obj in objects.values():
+        obj.rotation_mode = "QUATERNION"
+    # a bone outside the rig that is no passenger either (no usable mesh): it goes with the sacrum
+    followers = ct_rig.rig_plan(scene)["followers"]
+    loose = [n for n in objects if n not in rig.names and not mm.is_passenger(n) and n not in followers and n in pose_a and n in pose_b]
+    previous = {}
+
+    def key(frame, factors):
+        pose = mm.pass_pose(rig, pose_a, pose_b, pass_of, factors)
+        for name in loose:
+            pose[name] = mm.blend_rigid(pose_a[name], pose_b[name], factors[0], np.zeros(3))
+        for name, matrix in pose.items():
+            if name in objects:
+                objects[name].matrix_world = Matrix(matrix.tolist())
+        carry_passengers(scene, refresh=False)
+        for name, obj in objects.items():
+            if name in previous:  # the same side of the quaternion as the key before: no flip in between
+                quaternion = obj.rotation_quaternion.copy()
+                quaternion.make_compatible(previous[name])
+                obj.rotation_quaternion = quaternion
+            previous[name] = obj.rotation_quaternion.copy()
+            obj.keyframe_insert("location", frame=frame)
+            obj.keyframe_insert("rotation_quaternion", frame=frame)
+
+    passes = []
+    frame = first
+    factors = [0.0] * len(spine)
+    key(frame, factors)
+    for index, bone in enumerate(spine):
+        passes.append((bone, frame, turns[index]))
+        scene.timeline_markers.new(f"{mm.short(bone)} {turns[index]:.1f}\u00b0", frame=frame)
+        steps = list(range(key_every, move, key_every)) + [move]
+        for step in steps:
+            t = step / move
+            factors[index] = t * t * (3.0 - 2.0 * t)
+            key(frame + step, factors)
+        frame += move
+        if hold:
+            frame += hold
+            key(frame, factors)
+    scene[SEQUENCE] = [first, frame]
+    scene.frame_start, scene.frame_end = first, frame
+    scene.frame_set(first)
+    return first, frame, passes
 
 
 def animate(scene, start, target, seconds=8.0, key_every=4):
@@ -270,6 +395,43 @@ class BIOMECHANICS_OT_animate_to_pose(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class BIOMECHANICS_OT_animate_sequence(bpy.types.Operator):
+    """Animate from the start pose to the target one vertebra at a time, sacrum first and up to the skull: each vertebra moves in its own pass while the ones below stay in place. Any other animation is kept; the new frames go after it"""
+
+    bl_idname = "biomechanics.animate_sequence"
+    bl_label = "One Vertebra at a Time"
+    bl_options = {"REGISTER", "UNDO"}
+
+    target: bpy.props.StringProperty(name="Target pose", description="Saved pose to end in; empty takes the pose on screen")
+
+    def execute(self, context):
+        scene = context.scene
+        start = scene.biomechanics_anim_start or "Scan"
+        names = pose_names(scene)
+        if start not in names:
+            self.report({"ERROR"}, f"no saved pose '{start}'")
+            return {"CANCELLED"}
+        target = self.target
+        if target and target not in names:
+            self.report({"ERROR"}, f"no saved pose '{target}'")
+            return {"CANCELLED"}
+        _stop_solver()
+        if not target:
+            target = ANIM_TARGET
+            save_pose(scene, target)
+        try:
+            first, last, passes = animate_sequence(scene, start, target, scene.biomechanics_anim_each)
+        except ValueError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        if getattr(scene, "biomechanics_motion_heat", False):
+            from . import ct_motion_heat
+
+            ct_motion_heat.show(scene)
+        self.report({"INFO"}, f"{start} -> {target}, {len(passes)} passes from the sacrum up (frames {first}-{last}); press play")
+        return {"FINISHED"}
+
+
 class BIOMECHANICS_OT_clear_animation(bpy.types.Operator):
     """Remove the pose animation; the bones stay where they are"""
 
@@ -311,6 +473,9 @@ def draw_poses(layout, context):
     row = anim.row(align=True)
     row.operator(BIOMECHANICS_OT_animate_to_pose.bl_idname, text=f"Animate from {scene.biomechanics_anim_start or 'Scan'} to this pose", icon="ANIM")
     row.operator(BIOMECHANICS_OT_clear_animation.bl_idname, text="", icon="X")
+    row = anim.row(align=True)
+    row.operator(BIOMECHANICS_OT_animate_sequence.bl_idname, text="One vertebra at a time, sacrum up", icon="SORT_DESC").target = ""
+    row.prop(scene, "biomechanics_anim_each", text="Each (s)")
     from . import ct_pin
 
     ct_pin.draw(anim, scene)
@@ -333,9 +498,9 @@ def draw_poses(layout, context):
 
 
 CLASSES = (BIOMECHANICS_OT_save_pose, BIOMECHANICS_OT_load_pose, BIOMECHANICS_OT_delete_pose,
-           BIOMECHANICS_OT_animate_to_pose, BIOMECHANICS_OT_clear_animation)
+           BIOMECHANICS_OT_animate_to_pose, BIOMECHANICS_OT_animate_sequence, BIOMECHANICS_OT_clear_animation)
 PROPERTIES = ("biomechanics_pose_name", "biomechanics_pose_a", "biomechanics_pose_b", "biomechanics_pose_blend",
-              "biomechanics_anim_start", "biomechanics_anim_seconds")
+              "biomechanics_anim_start", "biomechanics_anim_seconds", "biomechanics_anim_each")
 
 
 def register():
@@ -364,6 +529,7 @@ def register():
     scene.biomechanics_pose_name = bpy.props.StringProperty(name="Pose Name", default="My pose")
     scene.biomechanics_anim_start = bpy.props.StringProperty(name="Start pose", default="Scan", description="Saved pose the animation starts from")
     scene.biomechanics_anim_seconds = bpy.props.FloatProperty(name="Seconds", default=8.0, min=1.0, max=60.0, description="Length of the animation")
+    scene.biomechanics_anim_each = bpy.props.FloatProperty(name="Seconds each", default=1.0, min=0.25, max=10.0, description="Length of one vertebra's pass in the one-at-a-time animation")
     scene.biomechanics_pose_a = bpy.props.EnumProperty(name="From", items=_pose_items, update=_pose_pick)
     scene.biomechanics_pose_b = bpy.props.EnumProperty(name="To", items=_pose_items, update=_pose_pick)
     scene.biomechanics_pose_blend = bpy.props.FloatProperty(

@@ -174,6 +174,55 @@ class MixAndKeyTests(unittest.TestCase):
         self.assertIn("3 joints that only work together", report.key_section({"from": "a", "to": "b", "key": key}))
 
 
+class PassTests(unittest.TestCase):
+    def setUp(self):
+        self.rig, self.neutral, self.points = stick_rig()
+        self.rest = {n: np.eye(4) for n in self.rig.names}
+        target = turn(self.rig, self.rest, "vertebrae_L3", [10.0, 0.0, 0.0])
+        target = turn(self.rig, target, "vertebrae_T6", [0.0, 0.0, 8.0])
+        self.target = turn(self.rig, target, "rib_left_6", [5.0, 0.0, 0.0])
+        self.spine, self.pass_of = mm.pass_order(self.rig)
+
+    def test_order(self):
+        self.assertEqual(self.spine, COLUMN)
+        self.assertEqual(self.pass_of["rib_left_6"], self.spine.index("vertebrae_T6"))
+        self.assertEqual(self.pass_of["sternum"], self.spine.index(self.rig.parent["sternum"]))
+
+    def test_turns(self):
+        turns = dict(zip(self.spine, mm.pass_turns(self.rig, self.rest, self.target, self.spine)))
+        self.assertAlmostEqual(turns["vertebrae_L3"], 10.0, places=5)
+        self.assertAlmostEqual(turns["vertebrae_T6"], 8.0, places=5)
+        self.assertAlmostEqual(turns["vertebrae_L1"], 0.0, places=5)
+
+    def test_end_points(self):
+        count = len(self.spine)
+        for factors, expected in (([0.0] * count, self.rest), ([1.0] * count, self.target)):
+            pose = mm.pass_pose(self.rig, self.rest, self.target, self.pass_of, factors)
+            for name in self.rig.names:
+                np.testing.assert_allclose(pose[name], expected[name], atol=1e-9)
+
+    def test_one_joint_at_a_time(self):
+        l3, t6 = self.spine.index("vertebrae_L3"), self.spine.index("vertebrae_T6")
+        factors = [1.0 if i <= l3 else 0.0 for i in range(len(self.spine))]
+        pose = mm.pass_pose(self.rig, self.rest, self.target, self.pass_of, factors)
+        # up to L3 the bones are where they end; above, they ride on L3 with their scan joints
+        for name in self.spine[: l3 + 1]:
+            np.testing.assert_allclose(pose[name], self.target[name], atol=1e-9)
+        turns = dict(zip(self.spine, mm.pass_turns(self.rig, self.rest, pose, self.spine)))
+        self.assertAlmostEqual(turns["vertebrae_L3"], 10.0, places=5)
+        self.assertAlmostEqual(turns["vertebrae_T6"], 0.0, places=5)
+        np.testing.assert_allclose(mm.inverse(pose["vertebrae_T6"]) @ pose["rib_left_6"], np.eye(4), atol=1e-9)
+        # half way through T6's pass its rib is half way too
+        factors[t6] = 0.5
+        for i in range(l3 + 1, t6):
+            factors[i] = 1.0
+        half = mm.pass_pose(self.rig, self.rest, self.target, self.pass_of, factors)
+        turns = dict(zip(self.spine, mm.pass_turns(self.rig, self.rest, half, self.spine)))
+        self.assertAlmostEqual(turns["vertebrae_T6"], 4.0, places=5)
+        rib = mm.inverse(half["vertebrae_T6"]) @ half["rib_left_6"]
+        self.assertAlmostEqual(np.degrees(np.linalg.norm(mm.rotation_vector(rib[:3, :3]))), 2.5, places=5)
+
+
 class PostureTests(unittest.TestCase):
     def setUp(self):
         self.rig, self.neutral, self.points = stick_rig()

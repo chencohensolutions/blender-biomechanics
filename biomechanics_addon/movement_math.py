@@ -688,6 +688,38 @@ def uniform_gains(value):
     return lambda _bone: (value, value, value, value)
 
 
+# ---------------------------------------------------------------- 2b. one joint at a time
+
+
+def pass_order(rig):
+    """The spine bottom up, and for every bone the index of the spine bone it takes its turn with
+    (itself, or the nearest spine bone it hangs on: a rib with its vertebra, the legs with the sacrum)."""
+    spine = [n for n in SPINE if n in rig.names]
+    index = {n: i for i, n in enumerate(spine)}
+    pass_of = {}
+    for n in rig.names:  # tree order: a parent before its children
+        pass_of[n] = index[n] if n in index else pass_of.get(rig.parent.get(n), 0)
+    return spine, pass_of
+
+
+def pass_turns(rig, pose_a, pose_b, spine):
+    """Degrees each spine bone turns against the bone below it (the first one: in space) from pose_a to pose_b."""
+    rel_a, rel_b = _relative(rig, pose_a), _relative(rig, pose_b)
+    return [math.degrees(float(np.linalg.norm(rotation_vector(pure_rotation(rel_b[n]) @ pure_rotation(rel_a[n]).T))))
+            if n in rel_a and n in rel_b else 0.0 for n in spine]
+
+
+def pass_pose(rig, pose_a, pose_b, pass_of, factors):
+    """The move from pose_a to pose_b taken one spine joint at a time: factors[i] (0..1) is how far
+    pass i has gone. A pass moves its spine bone, and what hangs on it, against the bone below;
+    everything above rides along. All zeros gives pose_a, all ones pose_b."""
+    def gains(bone):
+        f = factors[pass_of.get(bone, 0)]
+        return f, f, f, f
+
+    return mix(rig, pose_a, pose_b, gains, root_gain=factors[0])
+
+
 # ---------------------------------------------------------------- 6. posture numbers
 
 
