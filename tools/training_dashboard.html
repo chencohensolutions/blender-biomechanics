@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Network training</title>
+<style>
+  :root { --bg:#111418; --panel:#1a1f26; --ink:#e8ecf1; --muted:#8a94a3; --line:#2a313b; --accent:#5aa9ff; --good:#4cc38a; --warn:#f5a524; --bad:#f06060; }
+  html,body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width:1180px; margin:0 auto; padding:20px 16px 40px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 18px; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width: 900px) { .grid { grid-template-columns:1fr; } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  h2 { font-size:15px; margin:0 0 8px; display:flex; justify-content:space-between; align-items:baseline; }
+  h2 small { color:var(--muted); font-weight:400; }
+  .stat { display:inline-block; margin:2px 14px 6px 0; color:var(--muted); }
+  .stat b { color:var(--ink); font-weight:600; }
+  svg { width:100%; height:auto; display:block; }
+  .bar { fill:var(--accent); }
+  .axis { stroke:var(--line); }
+  text { fill:var(--muted); font-size:11px; }
+  .progress { height:8px; background:var(--line); border-radius:4px; overflow:hidden; margin:6px 0 10px; }
+  .progress i { display:block; height:100%; background:var(--accent); }
+  .pairs { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:6px; margin-top:8px; }
+  .pair { border:1px solid var(--line); border-radius:6px; padding:5px 7px; font-size:12px; }
+  .pair .n { color:var(--muted); display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pair .v { font-weight:600; }
+  .good { color:var(--good); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Network training, live</h1>
+  <p class="sub" id="status">Connecting…</p>
+  <div class="grid">
+    <section>
+      <h2>Joint limits <small id="limits-sub"></small></h2>
+      <div class="progress"><i id="limits-progress" style="width:0%"></i></div>
+      <div id="limits-stats"></div>
+      <svg id="limits-cloud" viewBox="0 0 560 200" aria-label="poses measured so far for the current pair: tilt against clearance"></svg>
+      <svg id="limits-curve" viewBox="0 0 560 180" aria-label="loss and holdout error of the pair being trained"></svg>
+      <div class="pairs" id="limits-pairs"></div>
+    </section>
+    <section>
+      <h2>Pose predictor <small id="pred-sub"></small></h2>
+      <div class="progress"><i id="pred-progress" style="width:0%"></i></div>
+      <div id="pred-stats"></div>
+      <svg id="pred-curve" viewBox="0 0 560 180" aria-label="predictor fit curve"></svg>
+      <svg id="pred-collect" viewBox="0 0 560 120" aria-label="collection: share of settled samples per chunk"></svg>
+    </section>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+function fmt(x, d=2) { return (x === null || x === undefined || Number.isNaN(x)) ? '–' : Number(x).toFixed(d); }
+function ago(ts) { if (!ts) return ''; const s = Math.max(0, Date.now()/1000 - ts); return s < 90 ? `${s.toFixed(0)} s ago` : `${(s/60).toFixed(0)} min ago`; }
+function curve(svg, series, labels, emptyText) {
+  // series: [{values:[[x,y],...], color}], draws each on its own scale normalised to [0,1]
+  const W = 560, H = 180, L = 40, R = 12, T = 12, B = 26;
+  let out = `<line class="axis" x1="${L}" y1="${H-B}" x2="${W-R}" y2="${H-B}"/><line class="axis" x1="${L}" y1="${T}" x2="${L}" y2="${H-B}"/>`;
+  if (!series.length || !series[0].values.length) { svg.innerHTML = out + `<text x="${L+8}" y="${H/2}">${emptyText || 'no epochs yet'}</text>`; return; }
+  const xmax = Math.max(...series.flatMap(s => s.values.map(v => v[0])), 1);
+  series.forEach((s, i) => {
+    const ys = s.values.map(v => v[1]); const ymax = Math.max(...ys) || 1; const ymin = Math.min(...ys);
+    const pts = s.values.map(v => `${L + (v[0]/xmax)*(W-L-R)},${T + (1 - (v[1]-ymin)/((ymax-ymin)||1))*(H-T-B)}`).join(' ');
+    out += `<polyline fill="none" stroke="${s.color}" stroke-width="2" points="${pts}"/>`;
+    out += `<text x="${L+8+i*230}" y="${T+10}" style="fill:${s.color}">${labels[i]}: ${fmt(ys[ys.length-1], 3)} (min ${fmt(ymin,3)}, start ${fmt(ys[0],3)})</text>`;
+  });
+  out += `<text x="${W-R-60}" y="${H-8}">epoch ${xmax}</text>`;
+  svg.innerHTML = out;
+}
+function cloud(svg, rows, total, stage) {
+  // rows: [rx, ry, rz, tx, ty, tz, clearance_mm]; x = flexion/extension deg, y = clearance mm
+  const W = 560, H = 200, L = 40, R = 12, T = 14, B = 26;
+  let out = `<line class="axis" x1="${L}" y1="${H-B}" x2="${W-R}" y2="${H-B}"/><line class="axis" x1="${L}" y1="${T}" x2="${L}" y2="${H-B}"/>`;
+  if (!rows.length) { svg.innerHTML = out + `<text x="${L+8}" y="${H/2}">${stage === 'dataset' ? 'first slice of poses coming…' : 'cloud of measured poses shows during the data stage'}</text>`; return; }
+  const xs = rows.map(r => r[0]), ys = rows.map(r => r[6]);
+  const xmin = Math.min(...xs), xmax = Math.max(...xs), ymin = Math.min(...ys), ymax = Math.max(...ys);
+  const X = v => L + (v - xmin) / ((xmax - xmin) || 1) * (W - L - R), Y = v => T + (1 - (v - ymin) / ((ymax - ymin) || 1)) * (H - T - B);
+  if (ymin < 0 && ymax > 0) out += `<line x1="${L}" x2="${W-R}" y1="${Y(0)}" y2="${Y(0)}" stroke="var(--muted)" stroke-dasharray="4 4"/>`;
+  rows.forEach(r => { out += `<circle cx="${X(r[0]).toFixed(1)}" cy="${Y(r[6]).toFixed(1)}" r="1.6" fill="${r[6] >= 0 ? 'var(--good)' : 'var(--bad)'}" fill-opacity="0.7"/>`; });
+  const clear = ys.filter(v => v >= 0).length;
+  out += `<text x="${L+8}" y="${T+10}">${total.toLocaleString()} poses measured · ${(100*clear/rows.length).toFixed(0)}% clear · flexion ${xmin.toFixed(0)}° … ${xmax.toFixed(0)}°</text>`;
+  out += `<text x="${W-R-120}" y="${H-8}">tilt (deg) → clearance (mm) ↑</text>`;
+  svg.innerHTML = out;
+}
+function render(data) {
+  const lim = data.limits || {}, pred = data.predictor || {};
+  $('status').textContent = `limits: ${lim.stage || 'none'} (${ago(lim.updated)})   ·   predictor: ${pred.stage || 'none'} (${ago(pred.updated)})`;
+  // limits
+  if (lim.pair_total) {
+    const done = (lim.pairs_done || []).length;
+    $('limits-progress').style.width = `${100*done/lim.pair_total}%`;
+    $('limits-sub').textContent = `${done} of ${lim.pair_total} pairs trained · ${lim.stage}${lim.pair ? ' · ' + lim.pair : ''}${lim.refine_round ? ' · refinement ' + lim.refine_round : ''}`;
+  } else { $('limits-sub').textContent = lim.stage || ''; }
+  const maes = (lim.pairs_done || []).map(p => p.mae_mm).filter(v => v !== null && v !== undefined);
+  const rangeText = lim.range_deg ? `<span class="stat">range ±<b>${Math.max(...lim.range_deg).toFixed(0)}°</b> / <b>${Math.max(...lim.range_mm).toFixed(0)} mm</b>${lim.expansions ? ' after ' + lim.expansions + ' widening' + (lim.expansions > 1 ? 's' : '') : ''}</span>` : '';
+  $('limits-stats').innerHTML = rangeText + (maes.length ? `<span class="stat">median error <b>${fmt(maes.slice().sort((a,b)=>a-b)[Math.floor(maes.length/2)], 3)} mm</b></span><span class="stat">worst pair <b>${fmt(Math.max(...maes),3)} mm</b></span><span class="stat">poses this pair <b>${lim.poses || '–'}</b></span>` : `<span class="stat">poses per pair <b>${lim.poses || '–'}</b></span>`);
+  cloud($('limits-cloud'), lim.measured || [], lim.measured_count || 0, lim.stage);
+  const ep = lim.epochs || [];
+  const limEmpty = lim.stage === 'dataset' ? `measuring poses against the distance fields (pair ${(lim.pair_index||0)+1} of ${lim.pair_total||'?'}); network training starts after the last pair` : lim.stage === 'done' ? 'run finished' : 'no epochs yet';
+  curve($('limits-curve'), [{values: ep.map(e => [e[0], e[1]]), color: 'var(--muted)'}, {values: ep.map(e => [e[0], e[2]]), color: 'var(--accent)'}], ['train loss', 'holdout error mm'], limEmpty);
+  $('limits-pairs').innerHTML = (lim.pairs_done || []).map(p => { const c = p.mae_mm < 0.3 ? 'good' : p.mae_mm < 0.5 ? 'warn' : 'bad'; return `<div class="pair"><span class="n" title="${p.pair}">${p.pair.replace(/vertebrae_/g,'')}</span><span class="v ${c}">${fmt(p.mae_mm,3)} mm</span> <span style="color:var(--muted)">max ${fmt(p.max_abs_mm,1)}</span></div>`; }).join('');
+  // predictor
+  if (pred.stage === 'collect' || pred.chunks_total) {
+    $('pred-progress').style.width = `${100*(pred.chunks_done||0)/(pred.chunks_total||1)}%`;
+    $('pred-sub').textContent = `collecting · ${pred.chunks_done||0} of ${pred.chunks_total||0} chunks of ${pred.samples_per_chunk||''} poses on ${pred.workers||''} workers`;
+    const ch = pred.chunks || [];
+    const conv = ch.length ? ch.reduce((a,c)=>a+c.converged,0)/ch.length : null;
+    const med = ch.length ? ch.map(c=>c.median_solves).sort((a,b)=>a-b)[Math.floor(ch.length/2)] : null;
+    $('pred-stats').innerHTML = `<span class="stat">settled <b>${conv===null?'–':(100*conv).toFixed(0)+'%'}</b></span><span class="stat">median solves <b>${med===null?'–':med.toFixed(0)}</b></span><span class="stat">worst strain <b>${ch.length?fmt(100*Math.max(...ch.map(c=>c.max_strain)),0)+'%':'–'}</b></span><span class="stat">worst overlap <b>${ch.length?fmt(Math.max(...ch.map(c=>c.max_penetration_mm)),2)+' mm':'–'}</b></span>`;
+    const W=560,H=120,L=40,R=12,T=10,B=24; let out=`<line class="axis" x1="${L}" y1="${H-B}" x2="${W-R}" y2="${H-B}"/>`;
+    const n=Math.max(ch.length,1), bw=Math.max(1,(W-L-R)/n-1);
+    ch.forEach((c,i)=>{ const h=c.converged*(H-T-B); out+=`<rect class="bar" x="${L+i*((W-L-R)/n)}" y="${H-B-h}" width="${bw}" height="${h}"/>`; });
+    out+=`<text x="${L}" y="${H-8}">share of poses settled, per chunk (in order finished)</text>`;
+    $('pred-collect').innerHTML = out;
+  }
+  if (pred.stage === 'fit' || pred.stage === 'done') {
+    const ep = pred.epochs || [];
+    const last = ep[ep.length-1] || [0];
+    $('pred-progress').style.width = `${100*last[0]/(pred.total_epochs||1)}%`;
+    $('pred-sub').textContent = `fitting · epoch ${last[0]} of ${pred.total_epochs} · ${pred.samples} poses · layers ${(pred.hidden||[]).join('×')}`;
+    curve($('pred-curve'), [{values: ep.map(e=>[e[0],e[2]]), color:'var(--accent)'}, {values: ep.map(e=>[e[0],e[3]]), color:'var(--good)'}], ['holdout translation mm', 'holdout rotation deg']);
+    if (pred.stage === 'done' && pred.metrics) $('pred-stats').innerHTML = `<span class="stat">translation <b>${fmt(pred.metrics.translation_mae_mm,3)} mm</b> (max ${fmt(pred.metrics.translation_max_mm,1)})</span><span class="stat">rotation <b>${fmt(pred.metrics.rotation_mae_deg,3)}°</b></span>`;
+  }
+  if (!pred.stage || pred.stage === 'waiting') { $('pred-sub').textContent = 'waiting for a run'; }
+}
+async function tick() {
+  try { const r = await fetch('/live.json', {cache:'no-store'}); render(await r.json()); }
+  catch (e) { $('status').textContent = 'dashboard server not reachable'; }
+}
+tick(); setInterval(tick, 2000);
+</script>
+</body>
+</html>
