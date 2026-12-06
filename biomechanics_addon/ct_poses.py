@@ -155,6 +155,9 @@ def _pose_pick(scene, context):
     from . import ct_rotation_view
 
     ct_rotation_view.refresh(scene)
+    from . import ct_movement
+
+    ct_movement.pose_pair_changed(scene)
 
 
 def _update_blend(scene, context):
@@ -321,6 +324,12 @@ def draw_poses(layout, context):
 
     ct_fabric.draw(box, scene)
     ct_rotation_view.draw(box, scene)
+    from . import ct_movement
+
+    ct_movement.draw(box, scene)
+    from . import ct_density_stress
+
+    ct_density_stress.draw(box, scene)
 
 
 CLASSES = (BIOMECHANICS_OT_save_pose, BIOMECHANICS_OT_load_pose, BIOMECHANICS_OT_delete_pose,
@@ -337,12 +346,18 @@ def register():
 
     ct_fabric.register()
     ct_rotation_view.register()
+    from . import ct_movement
+
+    ct_movement.register()
     from . import ct_pin
 
     ct_pin.register()
     from . import ct_motion_heat
 
     ct_motion_heat.register()
+    from . import ct_density_stress
+
+    ct_density_stress.register()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     scene = bpy.types.Scene
@@ -365,12 +380,20 @@ def unregister():
 
     ct_fabric.unregister()
     ct_rotation_view.unregister()
+    from . import ct_movement
+
+    ct_movement.unregister()
     from . import ct_pin
 
     ct_pin.unregister()
     from . import ct_motion_heat
 
     ct_motion_heat.unregister()
+    from . import ct_density_stress
+
+    if getattr(bpy.context.scene, 'biomechanics_density_stress', False):
+        ct_density_stress.hide(bpy.context.scene)
+    ct_density_stress.unregister()
     for name in PROPERTIES:
         if hasattr(bpy.types.Scene, name):
             delattr(bpy.types.Scene, name)

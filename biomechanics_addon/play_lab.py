@@ -445,6 +445,9 @@ class BIOMECHANICS_PT_play_panel(bpy.types.Panel):
             from . import ct_poses
 
             ct_poses.draw_poses(layout, context)  # draws its own "Poses" box
+            from . import ct_rib_handles
+
+            ct_rib_handles.draw_rib_tools(layout, context)
         except Exception as error:
             layout.label(text=f"Poses unavailable: {error}", icon="ERROR")
         row = layout.row()

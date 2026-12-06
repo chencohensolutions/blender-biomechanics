@@ -4,6 +4,7 @@ Two ways to measure:
   Total   the bone's whole turn in space (a vertebra high in the spine shows every bend below it)
   Joint   the turn of the bone relative to the bone it hangs on (vertebra on the one below, rib on
           its vertebra, thigh on the hip ...): where the movement really happens
+  Rib below   like Joint, but each rib relative to the rib below it on the same side
 Grey 0, blue 5, green 10, yellow 15, red 20 degrees and more. The colours go on the objects
 (Object colour shading); switching off puts back each bone's own colour.
 """
@@ -22,7 +23,6 @@ _saved = {}
 _axes = []  # [(point, direction, degrees, colour, radius)] for the overlay
 _handle = None
 MIN_AXIS_DEG = 2.0
-TOP_AXES = 8
 
 STOPS = ((0.0, (0.88, 0.88, 0.88)), (0.25, (0.2, 0.5, 1.0)), (0.5, (0.1, 0.85, 0.4)), (0.75, (1.0, 0.85, 0.1)), (1.0, (0.95, 0.1, 0.1)))
 FULL_DEG = 20.0
@@ -40,8 +40,14 @@ def ramp(degrees):
 SPINE = ["sacrum"] + [f"vertebrae_L{i}" for i in range(5, 0, -1)] + [f"vertebrae_T{i}" for i in range(12, 0, -1)] + [f"vertebrae_C{i}" for i in range(7, 0, -1)] + ["skull"]
 
 
-def parent_of(name):
-    """The bone `name` hangs on, for joint rotations (None: measured in space)."""
+def parent_of(name, mode="JOINT"):
+    """The bone `name` is measured against (None: measured in space). JOINT: the bone it hangs on.
+    BELOW: like JOINT, but a rib is measured against the rib below it on the same side (rib 12 on T12)."""
+    if mode == "BELOW":
+        m = re.match(r"^rib_(left|right)_(\d+)$", name)
+        if m:
+            below = f"rib_{m.group(1)}_{int(m.group(2)) + 1}"
+            return below if below in bpy.data.objects else "vertebrae_T12"
     if name in SPINE[1:]:
         return SPINE[SPINE.index(name) - 1]
     m = re.match(r"^rib_(left|right)_(\d+)$", name)
@@ -92,7 +98,7 @@ def motions(scene, first, second, mode="JOINT"):
         if a is None or b is None:
             continue
         start = _np(a)
-        parent = bpy.data.objects.get(parent_of(obj.name) or "") if mode == "JOINT" else None
+        parent = bpy.data.objects.get(parent_of(obj.name, mode) or "") if mode != "TOTAL" else None
         if parent is not None:
             pa, pb = ct_poses._matrix(parent, first), ct_poses._matrix(parent, second)
             if pa is not None and pb is not None:
@@ -111,7 +117,7 @@ def rotations(scene, first, second, mode="JOINT"):
         if a is None or b is None:
             continue
         qa, qb = a.to_quaternion(), b.to_quaternion()
-        parent = bpy.data.objects.get(parent_of(obj.name) or "") if mode == "JOINT" else None
+        parent = bpy.data.objects.get(parent_of(obj.name, mode) or "") if mode != "TOTAL" else None
         pa = ct_poses._matrix(parent, first) if parent is not None else None
         pb = ct_poses._matrix(parent, second) if parent is not None else None
         if pa is not None and pb is not None:
@@ -135,14 +141,11 @@ def refresh(scene):
     if getattr(scene, "biomechanics_rotation_axes", True):
         from . import ct_rig
 
-        # selected bones only; with none selected, the bones that turn most (else it is a hairball)
+        # selected bones only; with none selected, every bone that turns at least MIN_AXIS_DEG
         selected = {o.name for o in bpy.context.selected_objects}
         chosen = [(obj, D) for obj, D in motions(scene, first, second, scene.biomechanics_rotation_mode)]
         if any(obj.name in selected for obj, _D in chosen):
             chosen = [(obj, D) for obj, D in chosen if obj.name in selected]
-        else:
-            angle = lambda D: math.acos(max(-1.0, min(1.0, (np.trace(D[:3, :3]) - 1.0) / 2.0)))  # noqa: E731
-            chosen = sorted(chosen, key=lambda item: -angle(item[1]))[:TOP_AXES]
         for obj, D in chosen:
             axis = screw_axis(D)
             if axis is None or axis[2] < MIN_AXIS_DEG:
@@ -248,6 +251,8 @@ def _update(scene, _context):
 
 
 def _update_mode(scene, _context):
+    if getattr(scene, "biomechanics_rotation_colors", False):
+        _set_overlay(True)  # after an add-on reload the old draw handler is gone
     refresh(scene)
 
 
@@ -258,10 +263,11 @@ def draw(layout, scene):
         return
     box.prop(scene, "biomechanics_rotation_mode", expand=True)
     box.operator("biomechanics.inspect_rotation", icon="EYEDROPPER")
+    box.operator("biomechanics.axis_views", icon="RENDER_STILL")
     box.prop(scene, "biomechanics_rotation_axes")
     if scene.biomechanics_rotation_axes:
         box.label(text="line = rotation axis, white star = centre, arrow = direction (right hand)", icon="INFO")
-        box.label(text=f"Selected bones, or the {TOP_AXES} that turn most. Reselect, then toggle to update")
+        box.label(text=f"Selected bones, or every bone turning {MIN_AXIS_DEG:.0f}+ deg. Reselect, then toggle to update")
     column = box.column(align=True)
     column.label(text=f"{scene.biomechanics_pose_a} -> {scene.biomechanics_pose_b}")
     column.label(text="grey 0, blue 5, green 10, yellow 15, red 20+ deg")
@@ -407,8 +413,182 @@ class BIOMECHANICS_OT_inspect_rotation(bpy.types.Operator):
             y -= 20 * k
 
 
+# ---------------------------------------------------------------- one image per vertebra, looking down its axis
+
+VIEW_DIR = "renders/axis_views"
+
+
+def _vertebrae():
+    return [n for n in SPINE if n.startswith("vertebrae_") and n in bpy.data.objects]
+
+
+class BIOMECHANICS_OT_axis_views(bpy.types.Operator):
+    """Save one picture per vertebra, looking straight down its rotation axis (From pose light grey, To pose coloured, ring and arrow = the turn), for Joint and Total. Files go to renders/axis_views in the repo"""
+
+    bl_idname = "biomechanics.axis_views"
+    bl_label = "Axis View per Vertebra"
+
+    @classmethod
+    def poll(cls, context):
+        scene = context.scene
+        return context.area is not None and context.area.type == "VIEW_3D" and bool(scene.biomechanics_pose_a) and bool(scene.biomechanics_pose_b)
+
+    def execute(self, context):
+        from pathlib import Path
+
+        scene = context.scene
+        first, second = scene.biomechanics_pose_a, scene.biomechanics_pose_b
+        root = Path(__file__).resolve().parents[1] / VIEW_DIR
+        area = context.area
+        space = area.spaces.active
+        rv3d = space.region_3d
+        render = scene.render
+        saved = dict(loc=rv3d.view_location.copy(), rot=rv3d.view_rotation.copy(), dist=rv3d.view_distance,
+                     persp=rv3d.view_perspective, color=space.shading.color_type, light=space.shading.light,
+                     rx=render.resolution_x, ry=render.resolution_y, rp=render.resolution_percentage,
+                     hidden={o.name: _hidden(o) for o in scene.objects})
+        temps = []
+        count = 0
+        try:
+            for o in scene.objects:
+                try:
+                    o.hide_set(True)
+                except RuntimeError:
+                    pass
+            space.shading.color_type = "OBJECT"
+            render.resolution_x, render.resolution_y, render.resolution_percentage = 1400, 1050, 100
+            for mode in ("JOINT", "TOTAL"):
+                out_dir = root / mode.lower()
+                out_dir.mkdir(parents=True, exist_ok=True)
+                moves = dict((obj.name, D) for obj, D in motions(scene, first, second, mode))
+                summary = []
+                for name in _vertebrae():
+                    obj = bpy.data.objects[name]
+                    B = ct_poses_matrix(obj, second)
+                    if name not in moves or B is None:
+                        continue
+                    for t in temps:
+                        bpy.data.objects.remove(t, do_unlink=True)
+                    temps.clear()
+                    row = _axis_scene(scene, obj, moves[name], _np(B), rv3d, temps)
+                    label = name.replace("vertebrae_", "")
+                    bpy.ops.render.opengl(view_context=True)
+                    bpy.data.images["Render Result"].save_render(str(out_dir / f"{label}.png"))
+                    summary.append(dict(name=name, label=label, image=f"{label}.png", **row))
+                    count += 1
+                (out_dir / "summary.json").write_text(json.dumps(dict(first=first, second=second, mode=mode, vertebrae=summary), indent=1))
+        finally:
+            for t in temps:
+                bpy.data.objects.remove(t, do_unlink=True)
+            for o in scene.objects:
+                h = saved["hidden"].get(o.name)
+                if h is not None:
+                    try:
+                        o.hide_set(h)
+                    except RuntimeError:
+                        pass
+            rv3d.view_location, rv3d.view_rotation, rv3d.view_distance = saved["loc"], saved["rot"], saved["dist"]
+            rv3d.view_perspective = saved["persp"]
+            space.shading.color_type = saved["color"]
+            render.resolution_x, render.resolution_y, render.resolution_percentage = saved["rx"], saved["ry"], saved["rp"]
+            area.tag_redraw()
+        self.report({"INFO"}, f"Saved {count} axis views to {root}")
+        return {"FINISHED"}
+
+
+def _curve(scene, name, polylines, colour, thickness, temps):
+    data = bpy.data.curves.new(name, "CURVE")
+    data.dimensions = "3D"
+    data.bevel_depth = thickness
+    data.bevel_resolution = 2
+    for pts in polylines:
+        spline = data.splines.new("POLY")
+        spline.points.add(len(pts) - 1)
+        for p, q in zip(spline.points, pts):
+            p.co = (float(q[0]), float(q[1]), float(q[2]), 1.0)
+    obj = bpy.data.objects.new(name, data)
+    scene.collection.objects.link(obj)
+    obj.color = colour
+    temps.append(obj)
+    return obj
+
+
+def _axis_scene(scene, obj, D, B, rv3d, temps):
+    """Ghost (From), bone (To), axis, ring with arrow and centre as real objects; view down the axis."""
+    from mathutils import Vector
+
+    axis = screw_axis(D)
+    A = np.linalg.inv(D) @ B
+    corners = np.array([B[:3, :3] @ np.array(c) + B[:3, 3] for c in obj.bound_box])
+    centre = corners.mean(0)
+    size = float(np.linalg.norm(corners.max(0) - corners.min(0)))
+    if axis is None:
+        point, u, degrees, slide = centre, np.array([1.0, 0.0, 0.0]), 0.0, 0.0
+    else:
+        point, u, degrees = axis
+        point = point + ((centre - point) @ u) * u
+        slide = float(D[:3, 3] @ u)
+    colour = (*ramp(degrees), 1.0)
+    for tag, M, c in (("from", A, (0.82, 0.82, 0.82, 1.0)), ("to", B, colour)):
+        t = bpy.data.objects.new(f"_axisview_{tag}", obj.data)
+        scene.collection.objects.link(t)
+        t.matrix_world = Matrix(M.tolist())
+        t.color = c
+        if tag == "to":
+            t.show_in_front = True
+        temps.append(t)
+    offset_vec = (centre - point) - ((centre - point) @ u) * u
+    offset = float(np.linalg.norm(offset_vec))
+    radius = max(0.25 * size, 0.012)
+    helper = np.array([0.0, 0.0, 1.0]) if abs(u[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+    e1 = np.cross(u, helper)
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(u, e1)
+    span = math.radians(300)
+    arc = [point + radius * (math.cos(a) * e1 + math.sin(a) * e2) for a in np.linspace(0.0, span, 48)]
+    tip = arc[-1]
+    tangent = -math.sin(span) * e1 + math.cos(span) * e2
+    outward = (tip - point) / radius
+    head = [[tip - tangent * radius * 0.4 + outward * radius * 0.22, tip, tip - tangent * radius * 0.4 - outward * radius * 0.22]]
+    thick = max(size * 0.006, 0.0006)
+    _curve(scene, "_axisview_ring", [arc] + head, (1.0, 1.0, 1.0, 1.0), thick, temps).show_in_front = True
+    s = radius * 0.3
+    _curve(scene, "_axisview_centre", [[point - e1 * s, point + e1 * s], [point - e2 * s, point + e2 * s]], (1.0, 0.2, 0.8, 1.0), thick, temps).show_in_front = True
+    # the arc this bone's centre travels, from the From pose to the To pose
+    r_vec = offset_vec
+    if offset > 1e-6 and degrees > 0:
+        f1 = r_vec / offset
+        f2 = np.cross(u, f1)
+        travel = [point + offset * (math.cos(a) * f1 + math.sin(a) * f2) for a in np.linspace(-math.radians(degrees), 0.0, 24)]
+        _curve(scene, "_axisview_path", [travel, [point, centre]], (1.0, 0.85, 0.1, 1.0), thick * 0.7, temps).show_in_front = True
+    up = np.array([0.0, 0.0, 1.0]) if abs(u[2]) < 0.9 else np.array([0.0, -1.0, 0.0])
+    x = np.cross(up, u)
+    x /= np.linalg.norm(x)
+    y = np.cross(u, x)
+    rv3d.view_perspective = "ORTHO"
+    rv3d.view_rotation = Matrix([[x[0], y[0], u[0]], [x[1], y[1], u[1]], [x[2], y[2], u[2]]]).to_quaternion()
+    mid = (centre + (point + ((centre - point) @ u) * u)) / 2.0 if offset > size else centre
+    rv3d.view_location = Vector(mid.tolist())
+    rv3d.view_distance = max(size * 1.4, offset * 1.6 + radius * 2.0)
+    return dict(degrees=round(degrees, 2), axis=[round(float(v), 4) for v in u], axis_offset_mm=round(offset * 1000, 1), slide_mm=round(slide * 1000, 2))
+
+
+def _hidden(obj):
+    try:
+        return obj.hide_get()
+    except RuntimeError:
+        return None
+
+
+def ct_poses_matrix(obj, name):
+    from . import ct_poses
+
+    return ct_poses._matrix(obj, name)
+
+
 def register():
     bpy.utils.register_class(BIOMECHANICS_OT_inspect_rotation)
+    bpy.utils.register_class(BIOMECHANICS_OT_axis_views)
     scene = bpy.types.Scene
     scene.biomechanics_rotation_axes = bpy.props.BoolProperty(
         name="Show axes and centres", default=True, update=_update_mode,
@@ -419,6 +599,7 @@ def register():
     scene.biomechanics_rotation_mode = bpy.props.EnumProperty(
         name="Measure", default="JOINT", update=_update_mode,
         items=(("JOINT", "Joint", "Turn relative to the bone it hangs on: where the movement happens"),
+               ("BELOW", "Rib below", "Like Joint, but each rib against the rib below it on the same side (rib 12 against T12)"),
                ("TOTAL", "Total", "Whole turn in space: includes every bend below the bone")))
 
 
@@ -426,6 +607,10 @@ def unregister():
     _set_overlay(False)
     try:
         bpy.utils.unregister_class(BIOMECHANICS_OT_inspect_rotation)
+    except RuntimeError:
+        pass
+    try:
+        bpy.utils.unregister_class(BIOMECHANICS_OT_axis_views)
     except RuntimeError:
         pass
     for prop in ("biomechanics_rotation_colors", "biomechanics_rotation_mode", "biomechanics_rotation_axes"):

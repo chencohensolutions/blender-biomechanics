@@ -33,7 +33,7 @@ from .chain_interaction import (
     register_chain,
     unregister_chain,
 )
-from . import ct_rig
+from . import ct_contract, ct_rib_align, ct_rib_handles, ct_rig
 from .muscle_sheets import BIOMECHANICS_OT_toggle_muscle_sheets
 from .muscle_strings import (
     BIOMECHANICS_OT_build_muscle_strings,
@@ -139,10 +139,22 @@ def register():
     register_muscle_strings()
     register_chain()
     ct_rig.register_ct()
+    ct_contract.register()
+    ct_rib_align.register()
+    ct_rib_handles.register()
+    from . import ct_support_hover
+
+    ct_support_hover.register()
 
 
 def unregister():
     shutdown_neural_training()
+    from . import ct_support_hover
+
+    ct_support_hover.unregister()
+    ct_rib_handles.unregister()
+    ct_rib_align.unregister()
+    ct_contract.unregister()
     ct_rig.unregister_ct()
     unregister_chain()
     unregister_muscle_strings()
