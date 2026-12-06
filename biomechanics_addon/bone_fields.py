@@ -58,11 +58,27 @@ def mesh_fingerprint(obj):
     return digest
 
 
+# The checkout's own cache (next to biomechanics_addon/), used when the scene's folder is gone.
+REPOSITORY_CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "biomechanics_cache")
+
+
+def _has_files(path):
+    try:
+        return any(True for _ in os.scandir(path))
+    except OSError:
+        return False
+
+
 def cache_directory(scene):
     path = getattr(scene, "biomechanics_field_cache_dir", "") or DEFAULT_CACHE_DIR
     if path.startswith("//") and not bpy.data.filepath:
         return os.path.join(bpy.app.tempdir, "biomechanics_cache")
-    return bpy.path.abspath(path)
+    path = bpy.path.abspath(path)
+    # A .blend saved with an absolute cache path keeps it after the checkout moves (for example
+    # ~/Projects -> ~/Developer); that folder is then missing or empty, so use the checkout's cache.
+    if not _has_files(path) and _has_files(REPOSITORY_CACHE_DIR):
+        return REPOSITORY_CACHE_DIR
+    return path
 
 
 def field_path(scene, obj, voxel_mm):
