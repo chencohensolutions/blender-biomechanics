@@ -254,8 +254,46 @@ def _forget_sequence(scene):
     return span
 
 
+CAMERA = "Vertebra camera"
+
+
+def _sequence_camera(scene, rig, pose, passes, move, distance_mm=350.0):
+    """A camera that sits straight behind each vertebra for its pass (level with it, looking forward
+    along the vertebra's own back-to-front axis as it ends up) and glides to the next in the pause."""
+    from . import movement_math as mm
+
+    data = bpy.data.cameras.get(CAMERA) or bpy.data.cameras.new(CAMERA)
+    camera = bpy.data.objects.get(CAMERA) or bpy.data.objects.new(CAMERA, data)
+    if camera.name not in scene.collection.objects:
+        scene.collection.objects.link(camera)
+    camera.animation_data_clear()
+    camera.rotation_mode = "QUATERNION"
+    distance = distance_mm / rig.mm
+    data.lens, data.clip_start, data.clip_end = 50.0, distance / 50.0, distance * 100.0
+    previous = None
+    for bone, frame, _degrees in passes:
+        left, back, up = (mm.pure_rotation(pose[bone]) @ rig.frame[bone]).T
+        centre = mm.apply(pose[bone], rig.centroid[bone])
+        matrix = np.eye(4)
+        matrix[:3, 0], matrix[:3, 1], matrix[:3, 2], matrix[:3, 3] = -left, up, back, centre + back * distance
+        camera.matrix_world = Matrix(matrix.tolist())
+        if previous is not None:
+            quaternion = camera.rotation_quaternion.copy()
+            quaternion.make_compatible(previous)
+            camera.rotation_quaternion = quaternion
+        previous = camera.rotation_quaternion.copy()
+        for at in (frame, frame + move):
+            camera.keyframe_insert("location", frame=at)
+            camera.keyframe_insert("rotation_quaternion", frame=at)
+    scene.camera = camera
+    return camera
+
+
 def clear_sequence(scene):
     """Remove the one-vertebra-at-a-time keyframes and markers; any other animation stays."""
+    camera = bpy.data.objects.get(CAMERA)
+    if camera is not None:
+        camera.animation_data_clear()
     span = _forget_sequence(scene)
     if len(span) != 2:
         return
@@ -277,7 +315,7 @@ def _last_key():
     return int(round(last))
 
 
-def animate_sequence(scene, start, target, seconds_each=1.0, pause=0.25, key_every=3):
+def animate_sequence(scene, start, target, seconds_each=1.0, pause=0.25, key_every=3, camera=False):
     """Keyframe the move from pose `start` to pose `target` one vertebra at a time, sacrum first, up to the skull.
 
     In its pass a vertebra (with what hangs on it: its ribs; the legs with the sacrum; the sternum,
@@ -285,7 +323,8 @@ def animate_sequence(scene, start, target, seconds_each=1.0, pause=0.25, key_eve
     sits in `start` to where it sits in `target`; everything above rides along and everything below
     is already in place. The keys go after any animation that is already there (the next round
     hundred), each pass gets a timeline marker with the degrees its joint turns, and the timeline is
-    set to the new frames. Returns (first frame, last frame, [(bone, first frame, degrees)])."""
+    set to the new frames. `camera` adds a camera that sits behind each vertebra for its pass and
+    makes it the scene camera. Returns (first frame, last frame, [(bone, first frame, degrees)])."""
     from . import ct_movement, ct_rig, movement_math as mm
 
     rig = ct_movement.static(scene)["rig"]
@@ -345,6 +384,8 @@ def animate_sequence(scene, start, target, seconds_each=1.0, pause=0.25, key_eve
         if hold:
             frame += hold
             key(frame, factors)
+    if camera:
+        _sequence_camera(scene, rig, pose_b, passes, move)
     scene[SEQUENCE] = [first, frame]
     scene.frame_start, scene.frame_end = first, frame
     scene.frame_set(first)
@@ -420,10 +461,14 @@ class BIOMECHANICS_OT_animate_sequence(bpy.types.Operator):
             target = ANIM_TARGET
             save_pose(scene, target)
         try:
-            first, last, passes = animate_sequence(scene, start, target, scene.biomechanics_anim_each)
+            first, last, passes = animate_sequence(scene, start, target, scene.biomechanics_anim_each, camera=scene.biomechanics_anim_camera)
         except ValueError as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
+        if scene.biomechanics_anim_camera and context.screen is not None:
+            for area in context.screen.areas:  # look through the new camera
+                if area.type == "VIEW_3D":
+                    area.spaces.active.region_3d.view_perspective = "CAMERA"
         if getattr(scene, "biomechanics_motion_heat", False):
             from . import ct_motion_heat
 
@@ -476,6 +521,7 @@ def draw_poses(layout, context):
     row = anim.row(align=True)
     row.operator(BIOMECHANICS_OT_animate_sequence.bl_idname, text="One vertebra at a time, sacrum up", icon="SORT_DESC").target = ""
     row.prop(scene, "biomechanics_anim_each", text="Each (s)")
+    row.prop(scene, "biomechanics_anim_camera", text="", icon="VIEW_CAMERA", toggle=True)
     from . import ct_pin
 
     ct_pin.draw(anim, scene)
@@ -500,7 +546,7 @@ def draw_poses(layout, context):
 CLASSES = (BIOMECHANICS_OT_save_pose, BIOMECHANICS_OT_load_pose, BIOMECHANICS_OT_delete_pose,
            BIOMECHANICS_OT_animate_to_pose, BIOMECHANICS_OT_animate_sequence, BIOMECHANICS_OT_clear_animation)
 PROPERTIES = ("biomechanics_pose_name", "biomechanics_pose_a", "biomechanics_pose_b", "biomechanics_pose_blend",
-              "biomechanics_anim_start", "biomechanics_anim_seconds", "biomechanics_anim_each")
+              "biomechanics_anim_start", "biomechanics_anim_seconds", "biomechanics_anim_each", "biomechanics_anim_camera")
 
 
 def register():
@@ -530,6 +576,7 @@ def register():
     scene.biomechanics_anim_start = bpy.props.StringProperty(name="Start pose", default="Scan", description="Saved pose the animation starts from")
     scene.biomechanics_anim_seconds = bpy.props.FloatProperty(name="Seconds", default=8.0, min=1.0, max=60.0, description="Length of the animation")
     scene.biomechanics_anim_each = bpy.props.FloatProperty(name="Seconds each", default=1.0, min=0.25, max=10.0, description="Length of one vertebra's pass in the one-at-a-time animation")
+    scene.biomechanics_anim_camera = bpy.props.BoolProperty(name="Camera behind each vertebra", default=False, description="Add a camera that sits behind each vertebra for its pass and look through it")
     scene.biomechanics_pose_a = bpy.props.EnumProperty(name="From", items=_pose_items, update=_pose_pick)
     scene.biomechanics_pose_b = bpy.props.EnumProperty(name="To", items=_pose_items, update=_pose_pick)
     scene.biomechanics_pose_blend = bpy.props.FloatProperty(

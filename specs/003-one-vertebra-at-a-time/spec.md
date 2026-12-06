@@ -43,4 +43,7 @@ play.
   last existing key. Making the animation again replaces only its own keys and markers.
 - **FR-005**: Each pass has a timeline marker naming the vertebra and the degrees its joint turns;
   the scene's frame range is set to the new animation.
+- **FR-007**: Optional camera: it sits straight behind each vertebra (350 mm back along the vertebra's own
+  back axis in the target pose) for that vertebra's pass, glides to the next in the pause, and becomes the
+  scene camera; the 3D views switch to it.
 - **FR-006**: The pass maths is bpy-free and covered by host tests.

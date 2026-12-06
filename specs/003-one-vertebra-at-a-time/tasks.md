@@ -8,3 +8,4 @@
 - [x] T004 [US1] Keyframes after the existing animation, markers, frame range; re-run replaces only its own keys (FR-003, FR-004, FR-005) — `ct_poses.animate_sequence`, `clear_sequence`
 - [x] T005 [US1] Operator and Poses box button (FR-001) — `BIOMECHANICS_OT_animate_sequence`, `draw_poses`
 - [x] T006 [US1] Checked in Blender 5.2 on the CT model, Scan to "Before chair view": 26 passes, first frame = Scan, last = target, one group moving per pass, old keys unchanged
+- [x] T007 [US1] Camera behind each vertebra, toggle next to the button (FR-007) — `ct_poses._sequence_camera`, `biomechanics_anim_camera`
