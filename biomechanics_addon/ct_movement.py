@@ -876,6 +876,38 @@ def _fold(layout, scene, prop, text, icon):
     return opened
 
 
+def spine_shifts(scene):
+    """mm.spine_shifts for the Compare pair, None without one."""
+    picked = compare_poses(scene)
+    if picked is None:
+        return None
+    _first, _second, a, b = picked
+    return mm.spine_shifts(static(scene)["rig"], a, b)
+
+
+def _draw_spine_shifts(box, scene):
+    """Every vertebra, top down: how far its joint slides on the vertebra below, by direction."""
+    key = (getattr(scene, "biomechanics_pose_a", ""), getattr(scene, "biomechanics_pose_b", ""), id(_state.get("rows")))
+    if _state.get("shift_key") != key:
+        _state["shift_key"], _state["shifts"] = key, spine_shifts(scene)
+    shifts = _state.get("shifts")
+    if not shifts:
+        return
+    if not _fold(box, scene, "biomechanics_move_show_shifts", "Every vertebra's slide (mm)", "EMPTY_ARROWS"):
+        return
+
+    column = box.column(align=True)
+    column.label(text="  the disc centre moving against the vertebra below")
+    grid = column.grid_flow(row_major=True, columns=5, even_columns=False, align=True)
+    for head in ("", "total", "left / right", "fwd / back", "up / down"):
+        grid.label(text=head)
+    for row in reversed(shifts):
+        grid.label(text=mm.short(row["bone"]))
+        grid.label(text=f"{row['slide_total_mm']:.1f}")
+        for _part, value, word in row["slide_mm"]:
+            grid.label(text=f"{abs(value):.1f} {word}" if abs(value) >= 0.05 else "-")
+
+
 def _draw_breakdown(box, scene):
     box.prop(scene, "biomechanics_move_breakdown", toggle=True, icon="ORIENTATION_LOCAL")
     if not scene.biomechanics_move_breakdown:
@@ -898,6 +930,8 @@ def _draw_breakdown(box, scene):
     if not rows:
         column.label(text="Pick two different poses under Compare", icon="INFO")
         return
+    if part == "SLIDE":
+        _draw_spine_shifts(box, scene)
     ranked = sorted(rows, key=lambda r: -abs(_row_value(r, part)[0]))
     column.label(text="Most:")
     for row in ranked[:8]:
@@ -1055,7 +1089,7 @@ def register():
     _add("biomechanics_move_gap_ribs", bpy.props.BoolProperty(name="Spaces between ribs", default=True, description="Also measure the space from each rib to the next rib"))
     _add("biomechanics_move_gap_rib_reach", bpy.props.FloatProperty(name="Rib space reach (mm)", default=30.0, min=5.0, max=60.0))
     for name, default in (("biomechanics_move_show_breakdown", True), ("biomechanics_move_show_key", False), ("biomechanics_move_show_mixer", False), ("biomechanics_move_show_gaps", False),
-                          ("biomechanics_move_show_solver", False)):
+                          ("biomechanics_move_show_solver", False), ("biomechanics_move_show_shifts", True)):
         _add(name, bpy.props.BoolProperty(default=default))
 
 

@@ -461,6 +461,29 @@ def decompose(rig, pose_a, pose_b):
     return rows
 
 
+def spine_shifts(rig, pose_a, pose_b):
+    """One row per spine bone above the pelvis, bottom up: how far it is moved from pose_a to pose_b.
+
+    row = {bone, slide_mm [(part, signed mm, word)], slide_total_mm (its joint centre sliding on the
+           bone below, as in decompose), body_mm [(part, signed mm, word)], body_total_mm (its own
+           centre as carried by the pelvis: the pelvis's move in space taken out, in the pelvis's
+           left / forward / up), degrees}
+    """
+    rows = {row["bone"]: row for row in decompose(rig, pose_a, pose_b)}
+    root = rig.names[0]
+    axes = rig.frame[root]
+    out = []
+    for n in SPINE:
+        if n not in rows or n == root:
+            continue
+        seen = [apply(inverse(np.asarray(pose[root], dtype=np.float64)) @ np.asarray(pose[n], dtype=np.float64), rig.centroid[n]) for pose in (pose_a, pose_b)]
+        shift = axes.T @ (seen[1] - seen[0]) * rig.mm
+        body = [(part, float(v), pos if v >= 0 else neg) for (part, pos, neg), v in zip(SLIDE_PARTS, (shift[0], -shift[1], shift[2]))]
+        out.append({"bone": n, "slide_mm": rows[n]["slide_mm"], "slide_total_mm": rows[n]["slide_total_mm"],
+                    "body_mm": body, "body_total_mm": float(np.linalg.norm(shift)), "degrees": rows[n]["degrees"]})
+    return out
+
+
 def root_motion(rig, pose_a, pose_b):
     """The pelvis's own move in space: (degrees about left/back/up of the scan, shift mm left/back/up)."""
     root = rig.names[0]

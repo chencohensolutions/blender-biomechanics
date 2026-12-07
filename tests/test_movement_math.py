@@ -223,6 +223,32 @@ class PassTests(unittest.TestCase):
         self.assertAlmostEqual(np.degrees(np.linalg.norm(mm.rotation_vector(rib[:3, :3]))), 2.5, places=5)
 
 
+class SpineShiftTests(unittest.TestCase):
+    def setUp(self):
+        self.rig, self.neutral, self.points = stick_rig()
+        self.rest = {n: np.eye(4) for n in self.rig.names}
+
+    def test_slide_and_body_shift(self):
+        # L3 and everything on it 2 mm forward (-y) and 1 mm up; then the whole body moved in space
+        step = mm.rigid(np.eye(3), np.array([0.0, -0.002, 0.001]))
+        target = dict(self.rest)
+        for name in COLUMN[COLUMN.index("vertebrae_L3"):]:
+            target[name] = step @ self.rest[name]
+        carry = mm.rigid(mm.rotation_matrix(np.radians([0.0, 0.0, 30.0])), np.array([0.1, 0.2, 0.3]))
+        target = {n: carry @ m for n, m in target.items()}
+        rows = {row["bone"]: row for row in mm.spine_shifts(self.rig, self.rest, target)}
+        self.assertNotIn("sacrum", rows)
+        self.assertAlmostEqual(rows["vertebrae_L3"]["slide_total_mm"], 5 ** 0.5, places=6)
+        self.assertAlmostEqual(rows["vertebrae_L4"]["body_total_mm"], 0.0, places=6)
+        for bone, slide in (("vertebrae_L3", 5 ** 0.5), ("vertebrae_T6", 0.0)):
+            self.assertAlmostEqual(rows[bone]["slide_total_mm"], slide, places=6)
+            values = {part: (value, word) for part, value, word in rows[bone]["body_mm"]}
+            self.assertAlmostEqual(values["forward"][0], 2.0, places=6)
+            self.assertEqual(values["forward"][1], "forward")
+            self.assertAlmostEqual(values["apart"][0], 1.0, places=6)
+            self.assertAlmostEqual(values["sideways"][0], 0.0, places=6)
+
+
 class PostureTests(unittest.TestCase):
     def setUp(self):
         self.rig, self.neutral, self.points = stick_rig()
