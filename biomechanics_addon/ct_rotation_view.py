@@ -302,7 +302,7 @@ def _ray_bone(context, event, allowed):
 
 
 class BIOMECHANICS_OT_inspect_rotation(bpy.types.Operator):
-    """Hover over any bone: see the centre of rotation, the axis, and the circle that spot travels from the From pose to the To pose (Esc or right click ends)"""
+    """Hover over any bone: see the centre of rotation, the axis, the circle that spot travels from the From pose to the To pose, and how far the bone slides on the bone below (Esc or right click ends)"""
 
     bl_idname = "biomechanics.inspect_rotation"
     bl_label = "Inspect by Hovering"
@@ -316,6 +316,13 @@ class BIOMECHANICS_OT_inspect_rotation(bpy.types.Operator):
         scene = context.scene
         self.motions = {obj.name: D for obj, D in motions(scene, scene.biomechanics_pose_a, scene.biomechanics_pose_b, scene.biomechanics_rotation_mode)}
         self.info = None
+        self.slides = {}  # bone -> its joint's slide on the bone below (the Movement breakdown's row)
+        try:
+            from . import ct_movement
+
+            self.slides = {row["bone"]: row for row in ct_movement.breakdown(scene) or []}
+        except Exception:  # noqa: BLE001 - no rig for this scene: the inspector still shows the turn
+            pass
         self._handle_view = bpy.types.SpaceView3D.draw_handler_add(self._draw_view, (), "WINDOW", "POST_VIEW")
         self._handle_text = bpy.types.SpaceView3D.draw_handler_add(self._draw_text, (context,), "WINDOW", "POST_PIXEL")
         context.window_manager.modal_handler_add(self)
@@ -404,6 +411,12 @@ class BIOMECHANICS_OT_inspect_rotation(bpy.types.Operator):
             f"this spot: {info['radius'] * 1000:.0f} mm from the axis, travels {math.radians(info['degrees']) * info['radius'] * 1000:.0f} mm along the arc",
             f"slide along the axis {info['slide'] * 1000:+.1f} mm",
         ]
+        row = self.slides.get(info["name"])
+        if row is not None:
+            from . import movement_math as mm
+
+            parts = ", ".join(f"{abs(value):.1f} {word}" for _part, value, word in row["slide_mm"] if abs(value) >= 0.05)
+            lines.append(f"slides {row['slide_total_mm']:.1f} mm on {mm.short(row['parent'])}" + (f": {parts}" if parts else ""))
         blf.size(0, 14 * k)
         y = 40 * k + len(lines) * 20 * k
         for line in lines:
