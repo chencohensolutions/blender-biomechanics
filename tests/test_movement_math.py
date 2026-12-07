@@ -377,5 +377,43 @@ class FitGradientTests(unittest.TestCase):
         np.testing.assert_allclose(found, truth, atol=0.03)
 
 
+class AxisViewTests(unittest.TestCase):
+    def test_view_basis_sides(self):
+        left, back, up = np.eye(3)
+        # columns: screen right, screen up, toward the viewer
+        front = mm.view_basis(left, back, up, "FRONT")
+        np.testing.assert_allclose(front, np.column_stack([left, up, -back]), atol=1e-12)
+        side = mm.view_basis(left, back, up, "LEFT")
+        np.testing.assert_allclose(side[:, 0], back, atol=1e-12)  # seen from the left, the back is on the right
+        bottom = mm.view_basis(left, back, up, "BOTTOM")
+        np.testing.assert_allclose(bottom[:, 0], left, atol=1e-12)  # radiology: the body's left on the screen's right
+        np.testing.assert_allclose(bottom[:, 1], -back, atol=1e-12)
+        for name in mm.VIEW_SIDES:
+            m = mm.view_basis(left, back, up, name)
+            np.testing.assert_allclose(m.T @ m, np.eye(3), atol=1e-12)
+            self.assertAlmostEqual(np.linalg.det(m), 1.0)
+
+    def test_view_basis_follows_a_turned_bone(self):
+        r = mm.rotation_matrix([0.1, -0.3, 0.7])
+        left, back, up = r.T
+        np.testing.assert_allclose(mm.view_basis(left, back, up, "TOP"), r @ mm.view_basis(*np.eye(3), "TOP"), atol=1e-12)
+
+    def test_joint_screw_finds_the_axis_off_the_disc(self):
+        axis_point, u = np.array([0.0, 0.05, -0.02]), mm._unit(np.array([1.0, 0.2, 0.0]))
+        turn = mm.rotation_matrix(u * np.radians(6.0))
+        move = mm.rigid(turn, axis_point - turn @ axis_point + 0.002 * u)
+        child_a = mm.rigid(mm.rotation_matrix([0.0, 0.0, 0.3]), [0.0, 0.0, 0.1])
+        parent_a = mm.rigid(mm.rotation_matrix([0.2, 0.0, 0.0]), [0.01, 0.0, 0.0])
+        parent_b = mm.rigid(mm.rotation_matrix([0.1, 0.1, 0.0]), [0.0, 0.03, 0.0])
+        carried = parent_b @ mm.inverse(parent_a) @ child_a
+        point, direction, degrees, slide = mm.joint_screw(child_a, move @ carried, parent_a, parent_b)
+        np.testing.assert_allclose(direction, u, atol=1e-9)
+        self.assertAlmostEqual(degrees, 6.0, places=6)
+        self.assertAlmostEqual(slide, 0.002, places=9)
+        off = point - axis_point
+        np.testing.assert_allclose(off - (off @ u) * u, 0.0, atol=1e-9)  # on the same line
+        self.assertIsNone(mm.joint_screw(child_a, child_a))
+
+
 if __name__ == "__main__":
     unittest.main()

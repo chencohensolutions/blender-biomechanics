@@ -142,15 +142,17 @@ def register():
     ct_contract.register()
     ct_rib_align.register()
     ct_rib_handles.register()
-    from . import ct_support_hover
+    from . import ct_axis_view, ct_support_hover
 
     ct_support_hover.register()
+    ct_axis_view.register()
 
 
 def unregister():
     shutdown_neural_training()
-    from . import ct_support_hover
+    from . import ct_axis_view, ct_support_hover
 
+    ct_axis_view.unregister()
     ct_support_hover.unregister()
     ct_rib_handles.unregister()
     ct_rib_align.unregister()

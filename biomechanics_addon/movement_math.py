@@ -1098,3 +1098,46 @@ def gap_sides(rig, bone, points, change):
 
     return {"all": float(c.mean()), "left": mean(local[:, 0] > 0), "right": mean(local[:, 0] < 0), "front": mean(local[:, 1] < 0), "back": mean(local[:, 1] > 0),
             "most_open": float(c.max()), "most_closed": float(c.min()), "points": int(ok.sum())}
+
+
+# ---------------------------------------------------------------- views along a bone's own axes
+
+VIEW_SIDES = ("FRONT", "BACK", "LEFT", "RIGHT", "TOP", "BOTTOM")
+
+
+def view_from(toward, screen_up):
+    """3x3 whose columns are the screen's right, the screen's up and the direction toward the viewer
+    (a viewport rotation): the view looks along -`toward`, with `screen_up` (made square to it) up."""
+    z = _unit(np.asarray(toward, dtype=np.float64))
+    up = np.asarray(screen_up, dtype=np.float64)
+    y = _unit(up - (up @ z) * z)
+    return np.column_stack([np.cross(y, z), y, z])
+
+
+def view_basis(left, back, up, side):
+    """The viewport rotation (see view_from) that looks at a bone from `side` along its own anatomical
+    axes (`left`, `back`, `up`: world vectors). FRONT, BACK, LEFT and RIGHT keep the bone's up at the
+    top of the screen; TOP and BOTTOM put its front at the top (BOTTOM is the radiology axial view,
+    with the body's left on the screen's right)."""
+    left, back, up = (_unit(np.asarray(v, dtype=np.float64)) for v in (left, back, up))
+    toward, screen_up = {"FRONT": (-back, up), "BACK": (back, up), "LEFT": (left, up), "RIGHT": (-left, up),
+                         "TOP": (up, -back), "BOTTOM": (-up, -back)}[side]
+    return view_from(toward, screen_up)
+
+
+def joint_screw(child_a, child_b, parent_a=None, parent_b=None):
+    """The helical axis of a joint between pose a and pose b: the child's move with its parent held
+    still (the parent where it sits in b). (point on the axis, unit direction, degrees, slide along
+    the axis) in world coordinates, the direction by the right-hand rule; None when it hardly turns."""
+    child_a, child_b = np.asarray(child_a, dtype=np.float64), np.asarray(child_b, dtype=np.float64)
+    if parent_a is not None and parent_b is not None:
+        child_a = np.asarray(parent_b, dtype=np.float64) @ inverse(np.asarray(parent_a, dtype=np.float64)) @ child_a
+    move = child_b @ inverse(child_a)
+    r, t = pure_rotation(move), move[:3, 3]
+    w = rotation_vector(r)
+    angle = float(np.linalg.norm(w))
+    if angle < 1e-6:
+        return None
+    u = w / angle
+    point, *_ = np.linalg.lstsq(np.eye(3) - r, t - (t @ u) * u, rcond=None)
+    return point, u, math.degrees(angle), float(t @ u)
