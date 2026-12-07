@@ -208,6 +208,7 @@ def _draw_axes():
                 star += [tuple(point - axis * r), tuple(point + axis * r)]
             shader.uniform_float("color", (1.0, 1.0, 1.0, 1.0))
             batch_for_shader(shader, "LINES", {"pos": star}).draw(shader)
+            self._draw_slide(shader, info["name"])
     finally:
         gpu.state.line_width_set(1.0)
         gpu.state.point_size_set(1.0)
@@ -301,6 +302,9 @@ def _ray_bone(context, event, allowed):
     return None, None
 
 
+SLIDE_ARROW_SCALE = 10.0
+
+
 class BIOMECHANICS_OT_inspect_rotation(bpy.types.Operator):
     """Hover over any bone: see the centre of rotation, the axis, the circle that spot travels from the From pose to the To pose, and how far the bone slides on the bone below (Esc or right click ends)"""
 
@@ -316,11 +320,23 @@ class BIOMECHANICS_OT_inspect_rotation(bpy.types.Operator):
         scene = context.scene
         self.motions = {obj.name: D for obj, D in motions(scene, scene.biomechanics_pose_a, scene.biomechanics_pose_b, scene.biomechanics_rotation_mode)}
         self.info = None
+        self.arrows = {}  # bone -> (joint centre, slide vector), both in the bone's own coordinates
         self.slides = {}  # bone -> its joint's slide on the bone below (the Movement breakdown's row)
         try:
             from . import ct_movement
 
             self.slides = {row["bone"]: row for row in ct_movement.breakdown(scene) or []}
+            rig = ct_movement.static(scene)["rig"]
+            first, second = ct_movement.pose_matrices(scene.biomechanics_pose_a), ct_movement.pose_matrices(scene.biomechanics_pose_b)
+            for name in self.slides:
+                parent = rig.parent.get(name)
+                if any(bone not in pose for bone in (name, parent) for pose in (first, second)):
+                    continue
+                to = second[name]
+                end = to[:3, :3] @ rig.centre[name] + to[:3, 3]  # the joint centre in the To pose
+                carried = second[parent] @ np.linalg.inv(first[parent]) @ first[name]  # had it only ridden on the bone below
+                start = carried[:3, :3] @ rig.centre[name] + carried[:3, 3]
+                self.arrows[name] = (rig.centre[name], np.linalg.inv(to[:3, :3]) @ (end - start))
         except Exception:  # noqa: BLE001 - no rig for this scene: the inspector still shows the turn
             pass
         self._handle_view = bpy.types.SpaceView3D.draw_handler_add(self._draw_view, (), "WINDOW", "POST_VIEW")
@@ -392,10 +408,37 @@ class BIOMECHANICS_OT_inspect_rotation(bpy.types.Operator):
                 star += [tuple(centre - axis * r), tuple(centre + axis * r)]
             shader.uniform_float("color", (1.0, 1.0, 1.0, 1.0))
             batch_for_shader(shader, "LINES", {"pos": star}).draw(shader)
+            self._draw_slide(shader, info["name"])
         finally:
             gpu.state.line_width_set(1.0)
             gpu.state.blend_set("NONE")
             gpu.state.depth_test_set("LESS_EQUAL")
+
+    def _draw_slide(self, shader, name):
+        """Yellow arrow from where the joint centre started (carried by the bone below) along its
+        slide, SLIDE_ARROW_SCALE times longer than real so a few millimetres can be seen."""
+        arrow = self.arrows.get(name)
+        obj = bpy.data.objects.get(name)
+        if arrow is None or obj is None:
+            return
+        matrix = _np(obj.matrix_world)  # as on screen now
+        slide = matrix[:3, :3] @ arrow[1]
+        length = float(np.linalg.norm(slide))
+        if length < 1e-7:
+            return
+        tail = matrix[:3, :3] @ arrow[0] + matrix[:3, 3] - slide
+        tip = tail + slide * SLIDE_ARROW_SCALE
+        along = slide / length
+        side = np.cross(along, [0.0, 0.0, 1.0] if abs(along[2]) < 0.9 else [1.0, 0.0, 0.0])
+        side /= np.linalg.norm(side)
+        other = np.cross(along, side)
+        head = length * SLIDE_ARROW_SCALE * 0.25
+        lines = [tuple(tail), tuple(tip)]
+        for wing in (side, -side, other, -other):
+            lines += [tuple(tip), tuple(tip - along * head + wing * head * 0.45)]
+        gpu.state.line_width_set(5.0)
+        shader.uniform_float("color", (1.0, 0.9, 0.0, 1.0))
+        batch_for_shader(shader, "LINES", {"pos": lines}).draw(shader)
 
     def _draw_text(self, context):
         import blf  # pyright: ignore[reportMissingImports]
@@ -417,6 +460,8 @@ class BIOMECHANICS_OT_inspect_rotation(bpy.types.Operator):
 
             parts = ", ".join(f"{abs(value):.1f} {word}" for _part, value, word in row["slide_mm"] if abs(value) >= 0.05)
             lines.append(f"slides {row['slide_total_mm']:.1f} mm on {mm.short(row['parent'])}" + (f": {parts}" if parts else ""))
+            if info["name"] in self.arrows:
+                lines.append(f"yellow arrow: the slide, drawn {SLIDE_ARROW_SCALE:.0f}x longer")
         blf.size(0, 14 * k)
         y = 40 * k + len(lines) * 20 * k
         for line in lines:
